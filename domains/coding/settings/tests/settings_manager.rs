@@ -849,6 +849,7 @@ fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_
         "branchSummary",
         "retry",
         "defaultProjectTrust",
+        "permissions",
         "shellPath",
         "shellCommandPrefix",
         "npmCommand",
@@ -1059,4 +1060,124 @@ fn plugin_namespace_scoped_reads_and_writes_enforce_trust_and_workspace_boundari
         ),
         Err(SettingsError::WorkspaceReadOnly)
     ));
+}
+
+#[test]
+fn permissions_merge_additively_prevent_project_mode_escalation_and_persist_allow_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "theme": "dark",
+            "permissions": {
+                "defaultMode": "auto",
+                "deny": ["Read(.env)", "Bash(rm -rf *)"],
+                "ask": ["Bash(git push *)"],
+                "allow": ["Bash(cargo test *)"]
+            }
+        }),
+    );
+    write_json(
+        &project_dir.join(".pi").join("settings.json"),
+        json!({
+            "permissions": {
+                "defaultMode": "bypass",
+                "deny": ["Bash(rm -rf *)", "Bash(curl *)"],
+                "ask": ["Bash(npm publish *)"],
+                "allow": ["Bash(cargo test *)", "Bash(npm run lint)"]
+            }
+        }),
+    );
+
+    let manager = SettingsManager::new(&agent_dir);
+
+    // Untrusted project ignores project permissions completely.
+    let untrusted = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(untrusted.diagnostics().is_empty());
+    assert_eq!(
+        untrusted.effective().permissions.default_mode.as_deref(),
+        Some("auto")
+    );
+    assert_eq!(
+        untrusted.effective().permissions.deny,
+        vec!["Read(.env)", "Bash(rm -rf *)"]
+    );
+    assert_eq!(
+        untrusted.effective().permissions.ask,
+        vec!["Bash(git push *)"]
+    );
+    assert_eq!(
+        untrusted.effective().permissions.allow,
+        vec!["Bash(cargo test *)"]
+    );
+
+    // Trusted project merges rules additively (never drops global deny/ask) and CANNOT
+    // escalate defaultMode from global `auto` to `bypass`.
+    let trusted = manager.load(&SettingsContext::new(&project_dir, true));
+    assert!(trusted.diagnostics().is_empty());
+    assert_eq!(
+        trusted.effective().permissions.default_mode.as_deref(),
+        Some("auto")
+    );
+    assert_eq!(
+        trusted.effective().permissions.deny,
+        vec!["Read(.env)", "Bash(rm -rf *)", "Bash(curl *)"]
+    );
+    assert_eq!(
+        trusted.effective().permissions.ask,
+        vec!["Bash(git push *)", "Bash(npm publish *)"]
+    );
+    assert_eq!(
+        trusted.effective().permissions.allow,
+        vec!["Bash(cargo test *)", "Bash(npm run lint)"]
+    );
+
+    // User-owned workspace preset may override defaultMode and still merges rules additively.
+    let workspace_ctx = SettingsContext::new(&project_dir, true).with_workspace_overlay(
+        agent_dir.join("workspaces.json"),
+        serde_json::from_value(json!({
+            "permissions": {
+                "defaultMode": "plan",
+                "deny": ["Write(**)"]
+            }
+        }))
+        .unwrap(),
+    );
+    let workspace = manager.load(&workspace_ctx);
+    assert_eq!(
+        workspace.effective().permissions.default_mode.as_deref(),
+        Some("plan")
+    );
+    assert_eq!(
+        workspace.effective().permissions.deny,
+        vec!["Read(.env)", "Bash(rm -rf *)", "Write(**)"]
+    );
+
+    // Persisting a remembered allow rule appends atomically, deduplicates, and preserves
+    // unrelated keys and existing deny/ask rules.
+    assert!(
+        manager
+            .add_global_allow_permission_rule("Bash(git status *)")
+            .unwrap()
+    );
+    assert!(
+        !manager
+            .add_global_allow_permission_rule("Bash(git status *)")
+            .unwrap()
+    );
+    assert!(manager.add_global_allow_permission_rule("   ").is_err());
+
+    let reloaded = manager.load(&SettingsContext::new(&project_dir, false));
+    assert_eq!(reloaded.effective().theme.as_deref(), Some("dark"));
+    assert_eq!(
+        reloaded.effective().permissions.deny,
+        vec!["Read(.env)", "Bash(rm -rf *)"]
+    );
+    assert_eq!(
+        reloaded.effective().permissions.allow,
+        vec!["Bash(cargo test *)", "Bash(git status *)"]
+    );
 }

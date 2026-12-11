@@ -91,6 +91,8 @@ pub struct DaemonStatusReport {
     pub default_owner_route: Option<ThreadKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::OwnerPermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_rules: Option<crate::PermissionRuleCounts>,
 }
 
 /// Generation swap summary returned by [`IpcRequest::Reload`].

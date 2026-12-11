@@ -7,11 +7,12 @@ use serde_json::{Map, Value};
 use crate::{
     BranchSummarySettings, CompactionSettings, DefaultProjectTrust, DoubleEscapeActionSetting,
     FeatureSettings, FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings,
-    MarkdownSettings, MermaidModeSetting, PackageSource, PresentationDensitySetting,
-    PresentationIconSetSetting, ProviderRetrySettings, QueueModeSetting, QuietStartupSetting,
-    RetrySettings, SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope,
-    SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting,
-    TransportSetting, TreeFilterModeSetting, TuiModeSetting,
+    MarkdownSettings, MermaidModeSetting, PackageSource, PermissionsSettings,
+    PresentationDensitySetting, PresentationIconSetSetting, ProviderRetrySettings,
+    QueueModeSetting, QuietStartupSetting, RetrySettings, SettingsDiagnostic,
+    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues, TerminalSettings,
+    ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting, TreeFilterModeSetting,
+    TuiModeSetting,
 };
 
 pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, SettingsError> {
@@ -66,6 +67,7 @@ pub(crate) fn decode_values(
     SettingsValues {
         features: decode_features(document, origin, diagnostics),
         codemode: decode_codemode(document, origin, diagnostics),
+        permissions: decode_permissions(document, origin, diagnostics),
         default_provider: optional_string(document, "defaultProvider", origin, diagnostics),
         default_model: optional_string(document, "defaultModel", origin, diagnostics),
         model_thinking_levels: optional_object(
@@ -354,6 +356,37 @@ fn decode_features(
         session_transfer: optional_bool(object, "sessionTransfer", origin, diagnostics)
             .unwrap_or(defaults.session_transfer),
     }
+}
+
+fn decode_permissions(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> PermissionsSettings {
+    let Some(object) = optional_object(document, "permissions", origin, diagnostics) else {
+        return PermissionsSettings::default();
+    };
+    PermissionsSettings {
+        default_mode: optional_string(object, "defaultMode", origin, diagnostics)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        deny: trimmed_string_list(object, "deny", origin, diagnostics),
+        ask: trimmed_string_list(object, "ask", origin, diagnostics),
+        allow: trimmed_string_list(object, "allow", origin, diagnostics),
+    }
+}
+
+fn trimmed_string_list(
+    document: &Map<String, Value>,
+    key: &str,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> Vec<String> {
+    string_list(document, key, origin, diagnostics)
+        .into_iter()
+        .map(|entry| entry.trim().to_string())
+        .filter(|entry| !entry.is_empty())
+        .collect()
 }
 
 fn decode_compaction(

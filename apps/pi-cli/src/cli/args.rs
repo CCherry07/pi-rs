@@ -278,8 +278,8 @@ pub(crate) enum CliCommand {
     Approve {
         /// Identifier of the pending approval (`PendingApproval.approval_id`).
         approval_id: String,
-        /// Also pre-authorize subsequent calls to this tool for the rest of the session (non-bash tools).
-        #[arg(long)]
+        /// Also persist the suggested safe rule into global `settings.json` `permissions.allow`.
+        #[arg(long, alias = "remember")]
         session: bool,
         /// Render the approval resolution as machine-readable JSON.
         #[arg(long)]
@@ -323,7 +323,7 @@ pub(crate) enum DaemonCommand {
         /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
         #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
         idle_ttl_ms: Option<u64>,
-        /// Owner permission tier (`strict`, `balanced`, or `trust-owner`). Defaults to `channels.json` or `balanced`.
+        /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
         /// Render startup status as machine-readable JSON.
@@ -344,7 +344,7 @@ pub(crate) enum DaemonCommand {
         /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
         #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
         idle_ttl_ms: Option<u64>,
-        /// Owner permission tier (`strict`, `balanced`, or `trust-owner`). Defaults to `channels.json` or `balanced`.
+        /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
     },

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 
 use crate::{
-    FeatureSettingsPatch, PackageSource, SessionPreference, SettingsContext, SettingsDiagnostic,
-    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, UiSettingUpdate,
-    document, store,
+    FeatureSettingsPatch, PackageSource, PermissionsSettings, SessionPreference, SettingsContext,
+    SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot,
+    UiSettingUpdate, document, store,
 };
 
 const CONFIG_DIRECTORY: &str = ".pi";
@@ -91,6 +91,25 @@ impl SettingsManager {
             .and_then(Value::as_str)
             .and_then(crate::DefaultProjectTrust::parse_setting);
         effective.default_project_trust = workspace_trust.unwrap_or(global.default_project_trust);
+
+        let overlay_permissions = if has_workspace_overlay {
+            &workspace.permissions
+        } else {
+            &project.permissions
+        };
+        effective.permissions = PermissionsSettings {
+            // Project settings may never escalate or override `defaultMode`; only
+            // workspace presets (user-owned in `<agent_dir>/workspaces.json`) may
+            // override global `defaultMode`.
+            default_mode: workspace
+                .permissions
+                .default_mode
+                .clone()
+                .or_else(|| global.permissions.default_mode.clone()),
+            deny: merge_unique_strings(&global.permissions.deny, &overlay_permissions.deny),
+            ask: merge_unique_strings(&global.permissions.ask, &overlay_permissions.ask),
+            allow: merge_unique_strings(&global.permissions.allow, &overlay_permissions.allow),
+        };
 
         self.state
             .lock()
@@ -409,6 +428,33 @@ impl SettingsManager {
         self.record_write_outcome(scope, path, result)
     }
 
+    /// Atomically appends a rule to global `permissions.allow` under the settings file lock.
+    ///
+    /// Preserves all unrelated settings and existing `permissions` entries. Returns `Ok(true)`
+    /// if the rule was added, or `Ok(false)` if an identical rule was already present.
+    pub fn add_global_allow_permission_rule(&self, rule: &str) -> Result<bool, SettingsError> {
+        let path = self.global_path();
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            let error = SettingsError::InvalidDocument {
+                path: path.clone(),
+                message: "permission rule must not be empty".to_string(),
+            };
+            self.record_write_error(SettingsScope::Global, &path, &error);
+            return Err(error);
+        }
+        match store::append_unique_nested_string_array(&path, "permissions", "allow", trimmed) {
+            Ok((document, added)) => {
+                self.record_write_outcome(SettingsScope::Global, path, Ok(document))?;
+                Ok(added)
+            }
+            Err(error) => {
+                self.record_write_error(SettingsScope::Global, &path, &error);
+                Err(error)
+            }
+        }
+    }
+
     pub fn drain_errors(&self) -> Vec<SettingsDiagnostic> {
         std::mem::take(
             &mut self
@@ -513,4 +559,14 @@ impl SettingsManager {
     pub fn project_path(&self, cwd: &Path) -> PathBuf {
         cwd.join(CONFIG_DIRECTORY).join("settings.json")
     }
+}
+
+fn merge_unique_strings(base: &[String], overlay: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(base.len() + overlay.len());
+    for entry in base.iter().chain(overlay.iter()) {
+        if !merged.contains(entry) {
+            merged.push(entry.clone());
+        }
+    }
+    merged
 }

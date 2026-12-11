@@ -5063,17 +5063,27 @@ tokens and zero idle session RAM between discrete wakes:
      multi-root workspaces. `prune_clean_idle` removes clean idle worktrees while strictly
      preserving any worktree with uncommitted/untracked changes or unmerged commits ahead of its
      base commit.
-  4. **0-token deferred permissions & one-time `ApprovalGrant`s (`UnattendedPolicy`,
-     `ApprovalService`, `ApprovalGatePlugin`):** Auto-allows read-only tools, file edits confined to
-     an isolated worktree, and fail-closed read-only or preset-allowlisted shell commands. When an
-     unattended run attempts an unapproved side effect (and no live `InlineApprover` is attached),
-     `ApprovalGatePlugin` blocks tool execution, persists a valid `ToolResult` (`is_error = false`),
-     sets `terminate = true` on `ToolResultPatch` so the agent loop stops at **0 extra LLM turns**,
+  4. **0-token deferred permissions, declarative rules & `ApprovalGrant`s (`UnattendedPolicy`,
+     `PermissionRuleSet`, `PermissionConfig`, `RiskClassifier`, `ApprovalService`,
+     `ApprovalGatePlugin`):** Combines Claude Code-style orthogonal `OwnerPermissionMode`
+     (`default`, `accept-edits`, `auto` [default], `plan`, `dont-ask`, `bypass`), additive
+     `settings.json` `permissions` rules (`deny` > `ask` > `allow`, where project `.pi/settings.json`
+     overlays require project trust, merge additively, and can never drop global `deny`/`ask` or
+     escalate `defaultMode`), permanent built-in high-risk `ask` guardrails (`rm -rf`, `git push`,
+     `sudo`, sensitive credential paths, `curl | sh`), and an optional pluggable `RiskClassifier`
+     trait extension point. Compound shell commands are evaluated asymmetrically (`deny`/`ask` and
+     high-risk guardrails inspect every sub-segment and command substitution; `allow` rules fail
+     closed on unquoted compound operators and non-`/dev/null` redirections). Background wakes
+     always hard-deny standing `schedule` mutations, clamp `bypass` to `auto`, and keep conservative
+     `default` fallbacks. When an unattended run defers (and no live `InlineApprover` is attached),
+     `ApprovalGatePlugin` blocks tool execution, persists a valid `ToolResult`, sets
+     `terminate = true` on `ToolResultPatch` so the agent loop stops at **0 extra LLM turns**,
      records a `TaskCheckpoint` and `PendingApproval`, and enqueues an `ApprovalRequest` Outbox
-     card. Resolving the approval (via IM button or `pi approve <id>` / `pi reject <id>`) mints a
-     short-lived (`15m`), single-use `ApprovalGrant` bound to `(session_id, tool_name,
-     canonical_args_hash)` and immediately enqueues a trusted `ApprovalDecision` wake to resume the
-     session across `idle_ttl` evictions.
+     card. Resolving the approval (via IM button or `pi approve <id>` / `--remember` / `pi reject <id>`)
+     either mints a short-lived (`15m`), single-use `ApprovalGrant` bound to `(session_id,
+     tool_name, canonical_args_hash)` or—for safe non-high-risk calls via `ApproveForSession`—
+     atomically persists the suggested narrow rule into global `settings.json` `permissions.allow`
+     through an injected `RulePersister` callback and hot-updates active sessions immediately.
   5. **`DurableOutbox` & 48h anti-nag ledger (`OutboxDispatcher`, `RunOutboxContext`):** Enforces
      Silent Runs (`ReplyPolicy::SilentUnlessActionable` emits nothing unless `outbox_send` was
      called), personal `QuietHoursConfig` holding and digest-merging `Digest`/`Progress` deliveries
@@ -5089,7 +5099,7 @@ tokens and zero idle session RAM between discrete wakes:
   locking `channel_thread_context` to the originating group thread, enforcing symlink-safe
   `WorkspacePathGuard` read confinement, and denying disallowed calls synchronously without creating
   `PendingApproval` spam for the Owner.
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 2):** Touchpoint adapters
+- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 3):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/inbox/{source}`,
   first-party `pi-plugin-feishu`, and external native `cdylib` plugins such as Slack/Telegram)
   implement `pi_plugin::channel::ChannelPlugin` (`NativePluginKind::Channel = 3`,

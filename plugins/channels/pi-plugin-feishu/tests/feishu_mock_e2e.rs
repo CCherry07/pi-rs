@@ -2689,6 +2689,19 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
     ])
     .await;
     write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
+    // Explicitly gate `sh deploy.sh` via `settings.json` `permissions.ask` while running in
+    // default `auto` mode (approval 1 tests declarative `ask`; approvals 2/3 test built-in
+    // high-risk guardrails `git push` and `rm -rf`).
+    fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "permissions": {
+                "ask": ["Bash(sh deploy.sh)"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     let feishu = MockFeishuServer::start("cli_appr_e2e", "sec_appr_e2e").await;
     let opts = build_feishu_options(&feishu, &agent_dir, FeishuCardMode::Auto, 15);

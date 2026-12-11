@@ -1376,7 +1376,10 @@ async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes
     cfg.features = Features::none();
 
     // Default 5m `idle_ttl` (> 0): session stays warm in memory across all three wakes!
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    // Use `Default` mode so unallowlisted `sh release.sh` defers for approval on Wake 2.
+    let runner = CodingDaemonSessionRunner::new(cfg, store)
+        .unwrap()
+        .with_permission_mode(pi_daemon::OwnerPermissionMode::Default);
 
     let t1 = pi_utils::time::unix_timestamp_ms();
     inbox
@@ -2820,4 +2823,165 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
             .all(|rec| rec.attachments.is_empty()),
         "guest oncall must never enqueue local file attachments"
     );
+}
+
+#[tokio::test]
+async fn settings_permissions_rules_and_remember_rule_button_persist_to_settings_json() {
+    use pi_plugin::channel::ApprovalAction;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "theme": "dark",
+            "permissions": {
+                "defaultMode": "default",
+                "deny": ["Bash(rm -rf *)"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        // Turn 1: `bash("mkdir -p demo_a")` defers in `default` mode with suggested rule `Bash(mkdir *)`.
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-mkdir-1",
+            "bash",
+            json!({ "command": "mkdir -p demo_a" }),
+        )]),
+        // Turn 2 (after ApproveForSession): re-issue mkdir -p demo_a + run a DIFFERENT matching
+        // `mkdir -p demo_b` (no approval needed because `Bash(mkdir *)` is now live!) + attempt denied `rm -rf`.
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "tc-mkdir-2",
+                "bash",
+                json!({ "command": "mkdir -p demo_a" }),
+            ),
+            (
+                "tc-mkdir-3",
+                "bash",
+                json!({ "command": "mkdir -p demo_b" }),
+            ),
+            ("tc-deny-rm", "bash", json!({ "command": "rm -rf demo_a" })),
+        ]),
+        ScriptedTurn::Reply("Created demo_a and demo_b; rm -rf was denied by settings.json."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-perms-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    assert_eq!(
+        runner.permission_mode(),
+        pi_daemon::OwnerPermissionMode::Default
+    );
+
+    // Wake 1: defers `mkdir -p demo_a` with 3 buttons including `Always Allow: Bash(mkdir *)`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Create demo_a".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("perms-wake-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert!(outcome1.deferred_for_approval);
+
+    let pending = runner
+        .approvals()
+        .list_pending_approvals(Some(&outcome1.session_id), 2_100)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let approval_id = pending[0].approval_id.clone();
+
+    let outbox_items = outbox.list_records().unwrap();
+    assert_eq!(outbox_items.len(), 1);
+    assert_eq!(outbox_items[0].actions.len(), 3);
+    assert_eq!(
+        outbox_items[0].actions[1].label,
+        "Always Allow: Bash(mkdir *)"
+    );
+
+    // Wake 2: Owner clicks "Remember Rule" (`ApproveForSession`) -> persists `Bash(mkdir *)`
+    // to `<agent_dir>/settings.json`, executes both `mkdir -p demo_a` and `mkdir -p demo_b`,
+    // and hard-denies `rm -rf demo_a` with ZERO new PendingApproval rows.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::ApprovalDecision {
+                    approval_id,
+                    decision: ApprovalAction::ApproveForSession,
+                    actor_id: "owner-alice".to_owned(),
+                },
+            )
+            .with_dedupe_key("perms-wake-2"),
+            3_000,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
+    assert!(!outcome2.deferred_for_approval);
+
+    // Verify `Bash(mkdir *)` was persisted into `<agent_dir>/settings.json` while preserving `"theme": "dark"`.
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(agent_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["theme"], "dark");
+    assert_eq!(persisted["permissions"]["defaultMode"], "default");
+    assert_eq!(persisted["permissions"]["deny"], json!(["Bash(rm -rf *)"]));
+    assert_eq!(persisted["permissions"]["allow"], json!(["Bash(mkdir *)"]));
+
+    // Verify both directories exist (`demo_a` survived because `rm -rf` was denied!).
+    assert!(outcome2.active_cwd.join("demo_a").is_dir());
+    assert!(outcome2.active_cwd.join("demo_b").is_dir());
+    assert!(
+        runner
+            .approvals()
+            .list_pending_approvals(Some(&outcome2.session_id), 3_500)
+            .unwrap()
+            .is_empty(),
+        "denied `rm -rf` and remembered `mkdir` must leave 0 pending approvals"
+    );
+
+    runner.shutdown().await.unwrap();
 }

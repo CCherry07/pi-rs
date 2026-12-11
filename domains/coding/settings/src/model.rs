@@ -648,11 +648,40 @@ impl Default for CodemodeSettings {
     }
 }
 
+/// Declarative tool permission rules (`deny` > `ask` > `allow`) and default mode.
+///
+/// Mirrors Claude Code's `permissions` block in `settings.json`. Effective scope
+/// merging combines rule lists additively so project/workspace layers can never
+/// remove global `deny`/`ask` rules, and project settings cannot escalate
+/// `default_mode`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PermissionsSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ask: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+}
+
+impl PermissionsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.default_mode.is_none()
+            && self.deny.is_empty()
+            && self.ask.is_empty()
+            && self.allow.is_empty()
+    }
+}
+
 /// Validated values from one raw document or the effective deep merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsValues {
     pub codemode: CodemodeSettings,
     pub features: FeatureSettings,
+    pub permissions: PermissionsSettings,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
@@ -709,6 +738,7 @@ impl Default for SettingsValues {
         Self {
             features: FeatureSettings::default(),
             codemode: CodemodeSettings::default(),
+            permissions: PermissionsSettings::default(),
             default_provider: None,
             default_model: None,
             default_thinking_level: None,

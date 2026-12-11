@@ -14,14 +14,14 @@ use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
     DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
     LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OncallGroupSpec,
-    OwnerPermissionMode, PairingService, PrivateDaemonDir, SupervisorOptions, WorkerExit,
-    exit_code_for_daemon_error, run_supervisor_with_options,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir,
+    SupervisorOptions, WorkerExit, exit_code_for_daemon_error, run_supervisor_with_options,
 };
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_settings::SettingsManager;
+use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
 use crate::cli::{
@@ -133,12 +133,26 @@ pub(crate) async fn run_approve(
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
         );
     } else if session_wide {
-        println!(
-            "Approved {} for tool `{}` on session {} (session-wide tool grant minted; session woken).",
-            resolution.approval.approval_id,
-            resolution.approval.tool_name,
-            resolution.approval.session_id
-        );
+        if let Some(rule) = resolution
+            .approval
+            .resolution_note
+            .as_deref()
+            .and_then(|note| note.strip_prefix("remembered rule: "))
+        {
+            println!(
+                "Approved {} for tool `{}` on session {} (remembered `{rule}` in settings.json; session woken).",
+                resolution.approval.approval_id,
+                resolution.approval.tool_name,
+                resolution.approval.session_id
+            );
+        } else {
+            println!(
+                "Approved {} for tool `{}` on session {} (session-wide tool grant minted; session woken).",
+                resolution.approval.approval_id,
+                resolution.approval.tool_name,
+                resolution.approval.session_id
+            );
+        }
     } else {
         println!(
             "Approved {} for tool `{}` on session {} (one-time grant minted; session woken).",
@@ -815,7 +829,7 @@ struct ChannelDiscoveryConfig {
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<String>,
     permission_mode_override: Option<OwnerPermissionMode>,
-    shared_permission_mode: Arc<RwLock<OwnerPermissionMode>>,
+    shared_permission_config: Arc<RwLock<PermissionConfig>>,
     tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
 }
 
@@ -875,14 +889,32 @@ impl ChannelDiscoveryConfig {
             factories.push(ChannelPluginFactory::pinned(webhook));
         }
 
+        // Load global `settings.json` `permissions` (mode + declarative deny/ask/allow rules)
+        // BEFORE mutating live handles so invalid `permissions.defaultMode` fails reload atomically.
+        let settings_snapshot =
+            SettingsManager::new(&self.agent_dir).load(&SettingsContext::new(&self.cwd, false));
+        let global_perms = &settings_snapshot.global().permissions;
+        let settings_default_mode = match global_perms.default_mode.as_deref() {
+            Some(raw) => Some(raw.parse::<OwnerPermissionMode>()?),
+            None => None,
+        };
         let effective_permission_mode = self
             .permission_mode_override
             .or(loaded_channels.daemon_permission_mode)
+            .or(settings_default_mode)
             .unwrap_or_default();
+        let next_permission_config = PermissionConfig::new(
+            effective_permission_mode,
+            PermissionRuleSet {
+                deny: global_perms.deny.clone(),
+                ask: global_perms.ask.clone(),
+                allow: global_perms.allow.clone(),
+            },
+        );
         *self
-            .shared_permission_mode
+            .shared_permission_config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = effective_permission_mode;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_permission_config;
 
         Ok(factories)
     }
@@ -1015,8 +1047,10 @@ async fn run_single_daemon_worker(
 
     let tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let shared_permission_mode =
-        Arc::new(RwLock::new(permission_mode_override.unwrap_or_default()));
+    let shared_permission_config = Arc::new(RwLock::new(PermissionConfig::new(
+        permission_mode_override.unwrap_or_default(),
+        PermissionRuleSet::default(),
+    )));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -1025,7 +1059,7 @@ async fn run_single_daemon_worker(
         webhook_addr,
         webhook_secret: webhook_secret.clone(),
         permission_mode_override,
-        shared_permission_mode: Arc::clone(&shared_permission_mode),
+        shared_permission_config: Arc::clone(&shared_permission_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
     };
 
@@ -1056,7 +1090,8 @@ async fn run_single_daemon_worker(
 
     let mut runner = CodingDaemonSessionRunner::new(config, store.clone())?
         .with_channel_driver(Arc::clone(&channel_driver))
-        .with_shared_permission_mode(Arc::clone(&shared_permission_mode));
+        .with_shared_permission_config(Arc::clone(&shared_permission_config));
+    let rule_persister = runner.rule_persister();
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
         channel_reload_fn: Some(Arc::new({
@@ -1078,13 +1113,25 @@ async fn run_single_daemon_worker(
             }
         })),
         permission_mode_probe: Some(Arc::new({
-            let shared_permission_mode = Arc::clone(&shared_permission_mode);
+            let shared_permission_config = Arc::clone(&shared_permission_config);
             move || {
-                *shared_permission_mode
+                shared_permission_config
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mode
             }
         })),
+        permission_rules_probe: Some(Arc::new({
+            let shared_permission_config = Arc::clone(&shared_permission_config);
+            move || {
+                shared_permission_config
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rules
+                    .counts()
+            }
+        })),
+        rule_persister: Some(rule_persister),
         ..DaemonEngineOptions::default()
     };
 
@@ -1169,7 +1216,16 @@ async fn run_status(cli: &Cli, json_output: bool) -> Result<i32, String> {
             status.active_channels.join(", ")
         );
         if let Some(mode) = status.permission_mode {
-            println!("  Permission mode:     {mode}");
+            if let Some(rules) = status.permission_rules
+                && rules.total() > 0
+            {
+                println!(
+                    "  Permissions:         {mode} (deny: {}, ask: {}, allow: {})",
+                    rules.deny, rules.ask, rules.allow
+                );
+            } else {
+                println!("  Permissions:         {mode}");
+            }
         }
         if let Some(addr) = status.webhook_listen_addr {
             println!("  Webhook listener:    http://{addr}");
@@ -1677,7 +1733,7 @@ mod tests {
             load_channels_config_with_env(agent_dir, no_env).expect("valid daemon section");
         assert_eq!(
             loaded.daemon_permission_mode,
-            Some(OwnerPermissionMode::TrustOwner)
+            Some(OwnerPermissionMode::Bypass)
         );
         assert!(loaded.feishu.is_some());
 

@@ -98,6 +98,54 @@ pub(crate) fn patch_object_with_removals(
     })
 }
 
+pub(crate) fn append_unique_nested_string_array(
+    path: &Path,
+    object_key: &str,
+    field_key: &str,
+    item: &str,
+) -> Result<(Map<String, Value>, bool), SettingsError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| SettingsError::InvalidDocument {
+            path: path.to_path_buf(),
+            message: "settings path has no parent directory".to_string(),
+        })?;
+    fs::create_dir_all(parent).map_err(|source| SettingsError::Io {
+        operation: "create settings directory for",
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let guard = FileGuard::acquire(&lock_path(path))?;
+    let mut current = document::read(path)?;
+    let object = current
+        .entry(object_key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| SettingsError::InvalidDocument {
+            path: path.to_path_buf(),
+            message: format!("{object_key} must be an object"),
+        })?;
+    let array = object
+        .entry(field_key.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| SettingsError::InvalidDocument {
+            path: path.to_path_buf(),
+            message: format!("{object_key}.{field_key} must be an array of strings"),
+        })?;
+    let already_present = array
+        .iter()
+        .any(|entry| entry.as_str().map(str::trim) == Some(item));
+    if already_present {
+        drop(guard);
+        return Ok((current, false));
+    }
+    array.push(Value::String(item.to_string()));
+    persist(path, &current)?;
+    drop(guard);
+    Ok((current, true))
+}
+
 fn update_document(
     path: &Path,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<(), SettingsError>,

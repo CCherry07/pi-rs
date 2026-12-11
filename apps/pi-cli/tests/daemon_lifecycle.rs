@@ -280,6 +280,8 @@ async fn cli_daemon_end_to_end_webhook_wake_defer_cli_approve_and_idle_eviction(
             "e2e-webhook-secret",
             "--idle-ttl-ms",
             "100",
+            "--permission-mode",
+            "default",
             "--json",
         ],
     );
@@ -290,6 +292,7 @@ async fn cli_daemon_end_to_end_webhook_wake_defer_cli_approve_and_idle_eviction(
         String::from_utf8_lossy(&start_out.stderr),
     );
     let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    assert_eq!(start_json["permissionMode"], "default");
     cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
     let webhook_addr: SocketAddr = start_json["webhookListenAddr"]
         .as_str()

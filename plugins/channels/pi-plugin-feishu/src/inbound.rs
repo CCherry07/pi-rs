@@ -587,9 +587,7 @@ impl FeishuInboundRouter {
                     Ok(_) => {
                         let toast_msg = match &decision {
                             ApprovalAction::Approve => "已批准执行",
-                            ApprovalAction::ApproveForSession => {
-                                "已批准（本会话内同类工具免重复审批）"
-                            }
+                            ApprovalAction::ApproveForSession => "已批准并记住规则",
                             ApprovalAction::Reject { .. } => "已拒绝执行",
                             ApprovalAction::Revise { .. } => "已提交修改意见",
                         };

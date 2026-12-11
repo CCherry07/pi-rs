@@ -217,6 +217,33 @@ fn insert_runtime_and_resource_properties(properties: &mut Map<String, Value>) {
             "default": "ask",
             "description": "Default trust policy for unknown projects (honored in global and workspace-preset settings only)."
         },
+        "permissions": {
+            "type": "object",
+            "description": "Declarative tool permission rules (deny > ask > allow) and default mode.",
+            "additionalProperties": false,
+            "properties": {
+                "defaultMode": {
+                    "type": "string",
+                    "enum": ["default", "accept-edits", "auto", "plan", "dont-ask", "bypass"],
+                    "description": "Default unattended permission mode (honored in global and workspace-preset settings only)."
+                },
+                "deny": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Tool rules that are always denied, overriding ask, allow, and bypass mode."
+                },
+                "ask": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Tool rules that always prompt for approval (or deny in plan/dont-ask modes)."
+                },
+                "allow": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Tool rules automatically allowed without prompting unless denied or asked."
+                }
+            }
+        },
         "shellPath": { "type": "string" },
         "shellCommandPrefix": { "type": "string" },
         "npmCommand": { "type": "array", "items": { "type": "string" } },

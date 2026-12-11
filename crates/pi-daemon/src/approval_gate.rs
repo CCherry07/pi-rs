@@ -23,9 +23,14 @@ use crate::permissions::canonical_args_hash_str;
 use crate::store::classify_sqlite_error;
 use crate::{
     AccessProfile, DaemonError, DaemonStore, DurableOutbox, OutboxEnqueueRequest, OutboxRecord,
-    OutboxTarget, OwnerPermissionMode, PolicyDecision, RunOutboxContext, UnattendedPolicy,
-    canonical_json_string,
+    OutboxTarget, OwnerPermissionMode, PermissionConfig, PolicyDecision, RunOutboxContext,
+    UnattendedPolicy, canonical_json_string, suggest_allow_rule,
 };
+
+/// Callback invoked when the owner chooses to remember an approval as a persistent
+/// `permissions.allow` rule (for example, appending to global `settings.json` and updating
+/// the live shared [`PermissionConfig`]).
+pub type RulePersister = Arc<dyn Fn(&str) -> Result<(), DaemonError> + Send + Sync>;
 
 /// Canonical plugin identifier for [`ApprovalGatePlugin`].
 pub const APPROVAL_GATE_PLUGIN_ID: &str = "pi-daemon-approval-gate";
@@ -228,6 +233,7 @@ pub struct ApprovalService {
     pending_ttl_ms: i64,
     grant_ttl_ms: i64,
     inline_approvers: Arc<InlineApproverRegistry>,
+    rule_persister: Option<RulePersister>,
 }
 
 /// Alias for [`ApprovalService`].
@@ -252,7 +258,15 @@ impl ApprovalService {
             pending_ttl_ms: DEFAULT_PENDING_APPROVAL_TTL_MS,
             grant_ttl_ms: DEFAULT_APPROVAL_GRANT_TTL_MS,
             inline_approvers: Arc::new(InlineApproverRegistry::default()),
+            rule_persister: None,
         }
+    }
+
+    /// Attaches a [`RulePersister`] callback invoked when an owner resolves a pending approval
+    /// with [`ApprovalAction::ApproveForSession`] ("Remember Rule").
+    pub fn with_rule_persister(mut self, persister: RulePersister) -> Self {
+        self.rule_persister = Some(persister);
+        self
     }
 
     pub fn store(&self) -> &DaemonStore {
@@ -454,8 +468,14 @@ impl ApprovalService {
                 });
             }
 
-            let (new_status, resolution_note, minted_grant) =
-                resolve_action_in_tx(tx, &existing, &action, now_ms, self.grant_ttl_ms)?;
+            let (new_status, resolution_note, minted_grant) = resolve_action_in_tx(
+                tx,
+                &existing,
+                &action,
+                now_ms,
+                self.grant_ttl_ms,
+                self.rule_persister.as_ref(),
+            )?;
 
             tx.execute(
                 "UPDATE pending_approvals
@@ -562,8 +582,14 @@ impl ApprovalService {
                 });
             }
 
-            let (new_status, resolution_note, minted_grant) =
-                resolve_action_in_tx(tx, &existing, &action, now_ms, self.grant_ttl_ms)?;
+            let (new_status, resolution_note, minted_grant) = resolve_action_in_tx(
+                tx,
+                &existing,
+                &action,
+                now_ms,
+                self.grant_ttl_ms,
+                self.rule_persister.as_ref(),
+            )?;
 
             tx.execute(
                 "UPDATE pending_approvals
@@ -947,12 +973,20 @@ impl ApprovalService {
         })?;
 
         let args_preview = truncate_preview(&pending.canonical_args_json, 800);
+        let parsed_args =
+            serde_json::from_str::<Value>(&pending.canonical_args_json).unwrap_or(Value::Null);
+        let suggested_rule = suggest_allow_rule(&pending.tool_name, &parsed_args);
+        let rule_line = suggested_rule
+            .as_deref()
+            .map(|rule| format!("\n- **Remember rule**: `{rule}`"))
+            .unwrap_or_default();
         let body = format!(
-            "**Approval Required** (`{}`)\n\n- **Tool**: `{}`\n- **Session**: `{}`\n- **Reason**: {}\n\n```json\n{}\n```\n\nApprove with `pi approve {}` or reject with `pi reject {}`.",
+            "**Approval Required** (`{}`)\n\n- **Tool**: `{}`\n- **Session**: `{}`\n- **Reason**: {}{}\n\n```json\n{}\n```\n\nApprove with `pi approve {}` or reject with `pi reject {}`.",
             pending.approval_id,
             pending.tool_name,
             pending.session_id,
             pending.summary,
+            rule_line,
             args_preview,
             pending.approval_id,
             pending.approval_id,
@@ -964,10 +998,10 @@ impl ApprovalService {
             approval_id: Some(pending.approval_id.clone()),
             action: Some(ApprovalAction::Approve),
         }];
-        if pending.tool_name != "bash" {
+        if let Some(rule) = suggested_rule {
             actions.push(OutboundActionButton {
                 id: format!("approve-session:{}", pending.approval_id),
-                label: "Allow Tool (Session)".to_owned(),
+                label: format!("Always Allow: {rule}"),
                 style: OutboundButtonStyle::Secondary,
                 approval_id: Some(pending.approval_id.clone()),
                 action: Some(ApprovalAction::ApproveForSession),
@@ -1030,7 +1064,17 @@ pub(crate) struct DeferApprovalParams<'a> {
 pub fn resume_prompt_for_approval_resolution(resolution: &ApprovalResolution) -> String {
     match resolution.approval.status {
         ApprovalStatus::Approved => {
-            if resolution
+            if let Some(rule) = resolution
+                .approval
+                .resolution_note
+                .as_deref()
+                .and_then(|note| note.strip_prefix("remembered rule: "))
+            {
+                format!(
+                    "Approval {} for `{}` has been granted and saved to `permissions.allow` (`{rule}`). Continue now.",
+                    resolution.approval.approval_id, resolution.approval.tool_name,
+                )
+            } else if resolution
                 .grant
                 .as_ref()
                 .is_some_and(|g| g.canonical_args_hash == SESSION_TOOL_WILDCARD_HASH)
@@ -1154,6 +1198,7 @@ pub struct ApprovalGatePlugin {
     service: ApprovalService,
     policy: UnattendedPolicy,
     shared_permission_mode: Option<Arc<RwLock<OwnerPermissionMode>>>,
+    shared_permission_config: Option<Arc<RwLock<PermissionConfig>>>,
     access_profile: Arc<RwLock<AccessProfile>>,
     has_shared_access_profile: bool,
     default_run_context: Option<RunOutboxContext>,
@@ -1172,6 +1217,7 @@ impl Clone for ApprovalGatePlugin {
             service: self.service.clone(),
             policy: self.policy.clone(),
             shared_permission_mode: self.shared_permission_mode.clone(),
+            shared_permission_config: self.shared_permission_config.clone(),
             access_profile: Arc::clone(&self.access_profile),
             has_shared_access_profile: self.has_shared_access_profile,
             default_run_context: self.default_run_context.clone(),
@@ -1205,6 +1251,7 @@ impl ApprovalGatePlugin {
             service,
             policy: UnattendedPolicy::new(),
             shared_permission_mode: None,
+            shared_permission_config: None,
             access_profile: Arc::new(RwLock::new(AccessProfile::owner())),
             has_shared_access_profile: false,
             default_run_context: None,
@@ -1239,6 +1286,14 @@ impl ApprovalGatePlugin {
     /// permission tiers without recreating already-loaded sessions.
     pub fn with_shared_permission_mode(mut self, mode: Arc<RwLock<OwnerPermissionMode>>) -> Self {
         self.shared_permission_mode = Some(mode);
+        self
+    }
+
+    /// Attaches a live shared [`PermissionConfig`] (mode + declarative `deny`/`ask`/`allow`
+    /// rules) so `pi daemon reload` and remembered Feishu approval rules take effect immediately
+    /// across already-loaded sessions.
+    pub fn with_shared_permission_config(mut self, config: Arc<RwLock<PermissionConfig>>) -> Self {
+        self.shared_permission_config = Some(config);
         self
     }
 
@@ -1395,7 +1450,30 @@ impl ApprovalGatePlugin {
 
     fn effective_policy(&self, context: &AgentPluginContext) -> UnattendedPolicy {
         let mut policy = self.policy.clone();
-        if let Some(ref shared_mode) = self.shared_permission_mode {
+        if let Some(ref shared_config) = self.shared_permission_config {
+            let shared = shared_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let mut merged_rules = shared.rules;
+            for rule in &policy.rules().deny {
+                if !merged_rules.deny.contains(rule) {
+                    merged_rules.deny.push(rule.clone());
+                }
+            }
+            for rule in &policy.rules().ask {
+                if !merged_rules.ask.contains(rule) {
+                    merged_rules.ask.push(rule.clone());
+                }
+            }
+            for rule in &policy.rules().allow {
+                if !merged_rules.allow.contains(rule) {
+                    merged_rules.allow.push(rule.clone());
+                }
+            }
+            policy =
+                policy.with_permission_config(PermissionConfig::new(shared.mode, merged_rules));
+        } else if let Some(ref shared_mode) = self.shared_permission_mode {
             let mode = *shared_mode
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1757,6 +1835,7 @@ fn resolve_action_in_tx(
     action: &ApprovalAction,
     now_ms: i64,
     grant_ttl_ms: i64,
+    rule_persister: Option<&RulePersister>,
 ) -> Result<(ApprovalStatus, Option<String>, Option<ApprovalGrant>), DaemonError> {
     match action {
         ApprovalAction::Approve => {
@@ -1774,12 +1853,54 @@ fn resolve_action_in_tx(
             Ok((ApprovalStatus::Approved, None, Some(grant)))
         }
         ApprovalAction::ApproveForSession => {
-            if existing.tool_name == "bash" {
-                return Err(DaemonError::InvalidInput(
-                    "session-wide tool approval is not permitted for `bash`; approve individual shell commands instead"
-                        .to_owned(),
+            let parsed_args =
+                serde_json::from_str::<Value>(&existing.canonical_args_json).unwrap_or(Value::Null);
+            let Some(suggested_rule) = suggest_allow_rule(&existing.tool_name, &parsed_args) else {
+                return Err(DaemonError::InvalidInput(format!(
+                    "remembering a persistent permission rule is not permitted for `{}` with these arguments; approve this call once instead",
+                    existing.tool_name
+                )));
+            };
+
+            if let Some(persister) = rule_persister {
+                persister(&suggested_rule)?;
+                let grant = ApprovalGrant {
+                    grant_id: Uuid::now_v7().to_string(),
+                    approval_id: existing.approval_id.clone(),
+                    session_id: existing.session_id.clone(),
+                    tool_name: existing.tool_name.clone(),
+                    canonical_args_hash: existing.canonical_args_hash.clone(),
+                    created_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(grant_ttl_ms),
+                    consumed_at_ms: None,
+                };
+                insert_approval_grant_in_tx(tx, &grant)?;
+                return Ok((
+                    ApprovalStatus::Approved,
+                    Some(format!("remembered rule: {suggested_rule}")),
+                    Some(grant),
                 ));
             }
+
+            if existing.tool_name == "bash" {
+                let grant = ApprovalGrant {
+                    grant_id: Uuid::now_v7().to_string(),
+                    approval_id: existing.approval_id.clone(),
+                    session_id: existing.session_id.clone(),
+                    tool_name: existing.tool_name.clone(),
+                    canonical_args_hash: existing.canonical_args_hash.clone(),
+                    created_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(grant_ttl_ms),
+                    consumed_at_ms: None,
+                };
+                insert_approval_grant_in_tx(tx, &grant)?;
+                return Ok((
+                    ApprovalStatus::Approved,
+                    Some(format!("remembered rule: {suggested_rule}")),
+                    Some(grant),
+                ));
+            }
+
             let session_ttl_ms = grant_ttl_ms.max(DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS);
             let grant = ApprovalGrant {
                 grant_id: Uuid::now_v7().to_string(),
@@ -1794,7 +1915,7 @@ fn resolve_action_in_tx(
             insert_approval_grant_in_tx(tx, &grant)?;
             Ok((
                 ApprovalStatus::Approved,
-                Some("session-wide tool grant".to_owned()),
+                Some(format!("session-wide tool grant ({suggested_rule})")),
                 Some(grant),
             ))
         }
@@ -2700,8 +2821,10 @@ mod tests {
             );
         }
 
-        // 3. Evaluate Owner worktree vs non-worktree & allowlisted build commands.
-        let policy = UnattendedPolicy::new().with_readonly_tools(["mcp__argos__query_metrics"]);
+        // 3. Evaluate Owner worktree vs non-worktree & allowlisted build commands in Default mode.
+        let policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Default)
+            .with_readonly_tools(["mcp__argos__query_metrics"]);
         let owner_home = AccessProfile::Owner {
             in_isolated_worktree: false,
             allowlisted_build_commands: vec!["cargo test -p pi-daemon".to_owned()],
@@ -3549,7 +3672,7 @@ mod tests {
                 .is_none()
         );
 
-        // 3. `bash` must NOT offer `ApproveForSession` and MUST reject it if submitted directly.
+        // 3. High-risk `bash` (`rm -rf`) must NOT offer `ApproveForSession` and MUST reject it if submitted directly.
         let (pending_bash, _) = approvals
             .defer_and_enqueue(DeferApprovalParams {
                 session_id: "sess-a",
@@ -3560,7 +3683,9 @@ mod tests {
                 canonical_args_hash: canonical_args_hash_str(r#"{"command":"rm -rf /tmp/x"}"#),
                 summary: "Run bash".to_owned(),
                 run_ctx: None,
-                fallback_target: &OutboxTarget::Thread { thread: owner_dm },
+                fallback_target: &OutboxTarget::Thread {
+                    thread: owner_dm.clone(),
+                },
                 fallback_workspace: None,
                 now_ms: 3_000,
             })
@@ -3569,7 +3694,7 @@ mod tests {
         assert_eq!(
             records[1].actions.len(),
             2,
-            "bash must only expose Approve/Reject"
+            "high-risk bash must only expose Approve/Reject"
         );
         let err = approvals
             .resolve_approval(
@@ -3578,53 +3703,102 @@ mod tests {
                 "ou_owner",
                 3_100,
             )
-            .expect_err("bash must reject ApproveForSession");
+            .expect_err("high-risk bash must reject ApproveForSession");
         assert!(err.to_string().contains("not permitted for `bash`"));
 
-        // 4. `with_shared_permission_mode` hot-switches without recreating the plugin.
-        let shared_mode = Arc::new(RwLock::new(OwnerPermissionMode::Strict));
+        // 4. `with_rule_persister` + `with_shared_permission_config` persists safe Bash/tool rules
+        //    and hot-enables them across active sessions immediately without recreating the plugin.
+        let shared_config = Arc::new(RwLock::new(PermissionConfig::new(
+            OwnerPermissionMode::Default,
+            crate::PermissionRuleSet::default(),
+        )));
+        let persisted_rules = Arc::new(Mutex::new(Vec::<String>::new()));
+        let persisted_rules_cb = Arc::clone(&persisted_rules);
+        let shared_config_cb = Arc::clone(&shared_config);
+        let persisting_approvals = approvals.clone().with_rule_persister(Arc::new(move |rule| {
+            persisted_rules_cb.lock().unwrap().push(rule.to_owned());
+            shared_config_cb.write().unwrap().rules.add_allow_rule(rule);
+            Ok(())
+        }));
+
+        let (pending_cargo, _) = persisting_approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-a",
+                run_id: "run-3",
+                tool_call_id: "tc-cargo-1",
+                tool_name: "bash",
+                canonical_args_json: r#"{"command":"cargo test -p pi-daemon"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(
+                    r#"{"command":"cargo test -p pi-daemon"}"#,
+                ),
+                summary: "Run cargo test".to_owned(),
+                run_ctx: None,
+                fallback_target: &OutboxTarget::Thread { thread: owner_dm },
+                fallback_workspace: None,
+                now_ms: 4_000,
+            })
+            .expect("defer cargo test");
+        let records = outbox.list_records().expect("list outbox after cargo");
+        assert_eq!(records[2].actions.len(), 3);
+        assert_eq!(
+            records[2].actions[1].label,
+            "Always Allow: Bash(cargo test *)"
+        );
+
+        let remembered = persisting_approvals
+            .resolve_approval(
+                &pending_cargo.approval_id,
+                ApprovalAction::ApproveForSession,
+                "ou_owner",
+                4_100,
+            )
+            .expect("remember cargo test rule");
+        assert_eq!(
+            persisted_rules.lock().unwrap().as_slice(),
+            &["Bash(cargo test *)".to_owned()]
+        );
+        assert!(resume_prompt_for_approval_resolution(&remembered).contains("Bash(cargo test *)"));
+
         let executed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-        let skill_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
-            name: "skill_view",
-            mode: ToolExecutionMode::Parallel,
+        let bash_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "bash",
+            mode: ToolExecutionMode::Sequential,
             executions: Arc::clone(&executed),
-            output: "skill content",
+            output: "ok",
         });
         let provider = Arc::new(ScriptedProvider::new(
             ProviderId::new("scripted"),
             ModelId::new("test"),
             [
                 ScriptedTurn::ToolCalls(vec![make_tool_call(
-                    "tc-skill-1",
-                    "skill_view",
-                    json!({ "name": "research" }),
+                    "tc-cargo-2",
+                    "bash",
+                    json!({ "command": "cargo test --lib" }),
                 )]),
                 ScriptedTurn::Text("Done.".to_owned()),
             ],
         ));
-        let gate = ApprovalGatePlugin::new(approvals.clone())
-            .with_shared_permission_mode(Arc::clone(&shared_mode));
+        let gate = ApprovalGatePlugin::new(persisting_approvals)
+            .with_shared_permission_config(Arc::clone(&shared_config));
         let manager = MultiSessionManager::new(TestSessionFactory {
             gate,
-            tools: vec![skill_tool],
+            tools: vec![bash_tool],
             provider,
             env: Arc::new(RwLock::new(Environment::empty())),
         });
         let session = manager
             .create_session(CreateSessionOptions::backend_spec(
                 JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("hot-mode.jsonl"),
+                    agent_dir.join("sessions").join("hot-rule.jsonl"),
                 ),
             ))
             .await
-            .expect("create hot-mode session");
-        // Flip from Strict -> Balanced BEFORE prompt without recreating session/plugin!
-        *shared_mode.write().unwrap() = OwnerPermissionMode::Balanced;
+            .expect("create hot-rule session");
         session
             .current()
-            .prompt("View skill")
+            .prompt("Run cargo test --lib")
             .await
-            .expect("prompt in balanced mode");
+            .expect("remembered rule allows cargo test --lib immediately");
         let ran: Vec<String> = executed
             .lock()
             .unwrap()
@@ -3633,8 +3807,8 @@ mod tests {
             .collect();
         assert_eq!(
             ran,
-            vec!["skill_view".to_owned()],
-            "hot-switched Balanced mode must allow skill_view immediately"
+            vec!["bash".to_owned()],
+            "hot-updated PermissionConfig rule must allow `cargo test --lib` without approval"
         );
         manager.shutdown().await.expect("shutdown manager");
     }

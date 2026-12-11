@@ -627,14 +627,21 @@ pub(crate) fn build_approval_card_json(delivery: &OutboundDelivery, body_chunk: 
     let approve_label =
         find_action_label(&delivery.actions, |a| matches!(a, ApprovalAction::Approve))
             .unwrap_or("✅ 批准执行");
-    let approve_session_label = find_action_label(&delivery.actions, |a| {
+    let approve_session_label: Option<String> = find_action_label(&delivery.actions, |a| {
         matches!(a, ApprovalAction::ApproveForSession)
     })
     .map(|raw| {
-        if raw.eq_ignore_ascii_case("Allow Tool (Session)") {
-            "🔓 本会话放行此工具"
+        if let Some(rule) = raw.strip_prefix("Always Allow:") {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() {
+                "📌 记住规则".to_owned()
+            } else {
+                format!("📌 记住: {}", truncate_chars(trimmed, 24))
+            }
+        } else if raw.eq_ignore_ascii_case("Allow Tool (Session)") {
+            "📌 记住规则".to_owned()
         } else {
-            raw
+            raw.to_owned()
         }
     });
     let reject_label = find_action_label(&delivery.actions, |a| {
@@ -650,7 +657,7 @@ pub(crate) fn build_approval_card_json(delivery: &OutboundDelivery, body_chunk: 
 
     let approve_value =
         build_approval_callback_value(approval_id, "approve", &delivery.target, summary);
-    let approve_session_value = approve_session_label.map(|_| {
+    let approve_session_value = approve_session_label.as_ref().map(|_| {
         build_approval_callback_value(approval_id, "approve_session", &delivery.target, summary)
     });
     let reject_value =
@@ -808,8 +815,8 @@ pub(crate) fn build_locked_approval_card_json(
         ApprovalAction::Approve => ("green", "✅ 审批已批准", "已批准执行", None),
         ApprovalAction::ApproveForSession => (
             "green",
-            "✅ 审批已批准（本会话放行）",
-            "已批准执行，本会话内同类工具免重复审批",
+            "✅ 审批已批准（已记住规则）",
+            "已批准执行，规则已保存至 settings.json",
             None,
         ),
         ApprovalAction::Reject { reason } => (
@@ -1440,7 +1447,7 @@ mod tests {
             },
             OutboundActionButton {
                 id: "approve-session:appr-88".to_owned(),
-                label: "Allow Tool (Session)".to_owned(),
+                label: "Always Allow: SpawnAgent(scout)".to_owned(),
                 style: OutboundButtonStyle::Secondary,
                 approval_id: Some("appr-88".to_owned()),
                 action: Some(ApprovalAction::ApproveForSession),
@@ -1464,7 +1471,7 @@ mod tests {
                     == Some("approve_session")
             })
             .expect("3-button approval card must render approve_session button");
-        assert_eq!(session_btn["text"]["content"], "🔓 本会话放行此工具");
+        assert_eq!(session_btn["text"]["content"], "📌 记住: SpawnAgent(scout)");
 
         let session_val = button_callback_value(session_btn).unwrap().clone();
         let options = FeishuOptions {
@@ -1499,7 +1506,7 @@ mod tests {
             data["card"]["data"]["header"]["title"]["content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("本会话放行")
+                .contains("已记住规则")
         );
 
         let admitted = inbox.items.lock().await;

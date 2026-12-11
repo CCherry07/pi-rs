@@ -23,9 +23,10 @@ use pi_daemon::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, ChannelThreadContextTool, DaemonError,
     DaemonStore, DueTimerJob, DueTimerSource, DurableInbox, DurableOutbox, FinalizeRunOutcome,
     GlobalTimerTicker, InboxClaim, NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, OutboxTarget,
-    OwnerPermissionMode, PairingService, RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint,
-    TimerRunOutcome, UnattendedPolicy, apply_chain_depth_to_environment,
-    effective_chain_depth_for_claim, resume_prompt_for_approval_resolution,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
+    RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, UnattendedPolicy,
+    apply_chain_depth_to_environment, effective_chain_depth_for_claim,
+    resume_prompt_for_approval_resolution,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
@@ -910,7 +911,7 @@ pub struct CodingDaemonSessionRunner {
     channel_driver: Option<Arc<ChannelPluginDriver>>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
-    permission_mode: Arc<std::sync::RwLock<OwnerPermissionMode>>,
+    permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
     extra_readonly_tools: BTreeSet<String>,
     base_allowlisted_build_commands: Vec<String>,
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
@@ -947,9 +948,11 @@ impl CodingDaemonSessionRunner {
         ensure_private_dir(&sessions_dir).map_err(DaemonError::InsecurePath)?;
 
         let settings = SettingsManager::new(&config.agent_dir);
-        let default_trust = settings
-            .load(&config.settings_context(false))
-            .default_project_trust();
+        let initial_settings = settings.load(&config.settings_context(false));
+        let default_trust = initial_settings.default_project_trust();
+        let initial_permission_config = Arc::new(std::sync::RwLock::new(
+            permission_config_from_settings(&initial_settings.global().permissions),
+        ));
         let (project_trust, _trust_rx) = ProjectTrustService::new(
             &config.agent_dir,
             config.trust_override,
@@ -984,7 +987,9 @@ impl CodingDaemonSessionRunner {
         let pairing = PairingService::new(store.clone());
         let inbox = DurableInbox::new(store.clone(), pairing.clone());
         let outbox = DurableOutbox::new(store.clone(), pairing.clone());
-        let approvals = ApprovalService::new(store.clone(), outbox.clone());
+        let approvals = ApprovalService::new(store.clone(), outbox.clone()).with_rule_persister(
+            build_rule_persister(settings.clone(), Arc::clone(&initial_permission_config)),
+        );
         let worktrees = ManagedWorktreeService::new(&config.agent_dir);
 
         let persisted_index = load_persisted_session_index(&sessions_dir);
@@ -1009,7 +1014,7 @@ impl CodingDaemonSessionRunner {
             channel_driver: None,
             js_plugin_host: None,
             mcp_oauth_host: None,
-            permission_mode: Arc::new(std::sync::RwLock::new(OwnerPermissionMode::default())),
+            permission_config: initial_permission_config,
             extra_readonly_tools: BTreeSet::new(),
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
@@ -1061,26 +1066,43 @@ impl CodingDaemonSessionRunner {
     }
 
     pub fn with_permission_mode(self, mode: OwnerPermissionMode) -> Self {
-        *self
-            .permission_mode
+        self.permission_config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode = mode;
         self
     }
 
-    pub fn with_shared_permission_mode(
+    pub fn with_shared_permission_config(
         mut self,
-        mode: Arc<std::sync::RwLock<OwnerPermissionMode>>,
+        config: Arc<std::sync::RwLock<PermissionConfig>>,
     ) -> Self {
-        self.permission_mode = mode;
+        self.approvals = self.approvals.with_rule_persister(build_rule_persister(
+            self.settings.clone(),
+            Arc::clone(&config),
+        ));
+        self.permission_config = config;
         self
+    }
+
+    pub fn permission_config(&self) -> PermissionConfig {
+        self.permission_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn permission_mode(&self) -> OwnerPermissionMode {
-        *self
-            .permission_mode
+        self.permission_config
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode
+    }
+
+    /// Returns a [`RulePersister`] that atomically appends remembered `permissions.allow` rules
+    /// to global `settings.json` and hot-updates this runner's shared [`PermissionConfig`].
+    pub fn rule_persister(&self) -> RulePersister {
+        build_rule_persister(self.settings.clone(), Arc::clone(&self.permission_config))
     }
 
     pub fn with_allowlisted_build_commands(
@@ -1939,9 +1961,20 @@ impl CodingDaemonSessionRunner {
         let state_for_daemon_plugin = Arc::clone(&state);
 
         let approvals = self.approvals.clone();
-        let shared_permission_mode = Arc::clone(&self.permission_mode);
+        let shared_permission_config = Arc::clone(&self.permission_config);
+        let scoped_overlay_perms = if self.owner_config.workspace_preset.is_some() {
+            &settings_snapshot.workspace().permissions
+        } else {
+            &settings_snapshot.project().permissions
+        };
+        let scoped_rules = PermissionRuleSet {
+            deny: scoped_overlay_perms.deny.clone(),
+            ask: scoped_overlay_perms.ask.clone(),
+            allow: scoped_overlay_perms.allow.clone(),
+        };
         let policy = UnattendedPolicy::new()
-            .with_permission_mode(self.permission_mode())
+            .with_permission_config(self.permission_config())
+            .with_rules(scoped_rules)
             .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
         let state_for_approval_gate = Arc::clone(&state);
 
@@ -1969,7 +2002,7 @@ impl CodingDaemonSessionRunner {
                 let clock_state = Arc::clone(&state_for_approval_gate);
                 let mut gate = ApprovalGatePlugin::new(approvals.clone())
                     .with_policy(policy.clone())
-                    .with_shared_permission_mode(Arc::clone(&shared_permission_mode))
+                    .with_shared_permission_config(Arc::clone(&shared_permission_config))
                     .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
                     .with_clock(move || clock_state.effective_now_ms());
                 if let Some(sid) = state_for_approval_gate.session_id_hint() {
@@ -2584,4 +2617,37 @@ fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
     } else {
         pi_utils::time::unix_timestamp_ms().max(start_now_ms)
     }
+}
+
+fn permission_config_from_settings(perms: &pi_settings::PermissionsSettings) -> PermissionConfig {
+    let mode = perms
+        .default_mode
+        .as_deref()
+        .and_then(|raw| raw.parse::<OwnerPermissionMode>().ok())
+        .unwrap_or_default();
+    PermissionConfig::new(
+        mode,
+        PermissionRuleSet {
+            deny: perms.deny.clone(),
+            ask: perms.ask.clone(),
+            allow: perms.allow.clone(),
+        },
+    )
+}
+
+fn build_rule_persister(
+    settings: SettingsManager,
+    shared_config: Arc<std::sync::RwLock<PermissionConfig>>,
+) -> RulePersister {
+    Arc::new(move |rule: &str| {
+        settings
+            .add_global_allow_permission_rule(rule)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        shared_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rules
+            .add_allow_rule(rule);
+        Ok(())
+    })
 }

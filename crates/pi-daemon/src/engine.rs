@@ -46,6 +46,9 @@ pub type WebhookAddrProbe = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 /// Dynamic query closure returning the currently active [`crate::OwnerPermissionMode`].
 pub type PermissionModeProbe = Arc<dyn Fn() -> crate::OwnerPermissionMode + Send + Sync>;
 
+/// Dynamic query closure returning the currently active declarative [`crate::PermissionRuleCounts`].
+pub type PermissionRulesProbe = Arc<dyn Fn() -> crate::PermissionRuleCounts + Send + Sync>;
+
 /// Execution summary returned by [`DaemonSessionHost::execute_claim`].
 #[derive(Debug, Clone)]
 pub struct HostClaimOutcome {
@@ -122,6 +125,8 @@ pub struct DaemonEngineOptions {
     pub channel_reload_fn: Option<ChannelFactoryReloadFn>,
     pub webhook_addr_probe: Option<WebhookAddrProbe>,
     pub permission_mode_probe: Option<PermissionModeProbe>,
+    pub permission_rules_probe: Option<PermissionRulesProbe>,
+    pub rule_persister: Option<crate::RulePersister>,
 }
 
 impl std::fmt::Debug for DaemonEngineOptions {
@@ -154,6 +159,8 @@ impl Default for DaemonEngineOptions {
             channel_reload_fn: None,
             webhook_addr_probe: None,
             permission_mode_probe: None,
+            permission_rules_probe: None,
+            rule_persister: None,
         }
     }
 }
@@ -720,7 +727,10 @@ impl DaemonEngine {
         let inbox = DurableInbox::new(store.clone(), pairing.clone());
         let outbox = DurableOutbox::new(store.clone(), pairing.clone());
         let outbox_dispatcher = OutboxDispatcher::new(outbox.clone());
-        let approvals = ApprovalService::new(store, outbox.clone());
+        let mut approvals = ApprovalService::new(store, outbox.clone());
+        if let Some(ref persister) = options.rule_persister {
+            approvals = approvals.with_rule_persister(Arc::clone(persister));
+        }
 
         let recovered_claims = inbox.recover_orphaned_claims(now_ms)?;
 
@@ -894,6 +904,11 @@ async fn dispatch_ipc_request(
                 permission_mode: state
                     .options
                     .permission_mode_probe
+                    .as_ref()
+                    .map(|probe| probe()),
+                permission_rules: state
+                    .options
+                    .permission_rules_probe
                     .as_ref()
                     .map(|probe| probe()),
             };

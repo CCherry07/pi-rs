@@ -1082,9 +1082,6 @@ permissions (world- or group-accessible files and symlinks are rejected with exi
 
 ```json
 {
-  "daemon": {
-    "permissionMode": "balanced"
-  },
   "feishu": {
     "enabled": true,
     "domain": "feishu",
@@ -1101,13 +1098,66 @@ permissions (world- or group-accessible files and symlinks are rejected with exi
 chmod 600 ~/.pi/agent/channels.json
 ```
 
-- `"daemon.permissionMode"` (or `--permission-mode` / `PI_DAEMON_PERMISSION_MODE`) selects the
-  Owner unattended permission tier: `"strict"`, `"balanced"` (default: auto-allows read-only
-  first-party tools like `skill_view` / `wait_agent`, read-only MCP tools, and harmless `/dev/null`
-  shell redirections, and offers a session-scoped **Allow Tool (Session)** approval button for
-  non-`bash` tools), or `"trust-owner"` (auto-allows direct Owner prompts while keeping `GuestOncall`
-  and background timer/alert wakes strictly gated). Hot-reloads on `pi daemon reload` when not
-  pinned by CLI flags.
+### Configure unattended permissions (`settings.json`)
+
+Daemon tool permissions use a Claude Code-style orthogonal two-layer model configured under
+`"permissions"` in `~/.pi/agent/settings.json` (and additively merged with trusted
+`<repo>/.pi/settings.json` or workspace presets, which can never remove global `deny`/`ask` rules
+or escalate `defaultMode`):
+
+```json
+{
+  "permissions": {
+    "defaultMode": "auto",
+    "deny": [
+      "Read(.env)",
+      "Read(~/.ssh/*)",
+      "Bash(rm -rf *)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "mcp__github__*"
+    ],
+    "allow": [
+      "Bash(cargo test *)",
+      "Bash(npm run *)",
+      "mcp__argos__*"
+    ]
+  }
+}
+```
+
+- **Precedence (`deny` > `ask` > `allow`):** Explicit `deny` beats everything (including `bypass`).
+  `ask` forces approval (or denies in `plan`/`dont-ask`). `allow` auto-approves safe single commands
+  (failing closed on unquoted compound shell operators like `&&`/`;`/`|`/`$(...)`/redirections).
+- **Built-in high-risk guardrails:** Destructive deletions (`rm -rf`, `git reset --hard`,
+  `git clean -fd`), remote publishes/pushes (`git push`, `npm publish`, `cargo publish`,
+  `gh pr merge`), privilege escalation (`sudo`, `launchctl`, `systemctl`), pipe-to-shell
+  (`curl ... | sh`), and sensitive credential paths (`.env`, `~/.ssh/*`, `~/.aws/*`,
+  `~/.pi/agent/auth.json`, `channels.json`, `daemon/state.db`) always ask (except in direct-Owner
+  `bypass`).
+- **Modes (`permissions.defaultMode`, or `--permission-mode` / `PI_DAEMON_PERMISSION_MODE`):**
+  - `auto` *(default)*: auto-allows routine local dev (edits, routine local shell, subagents) on
+    direct Owner turns while guarding high-risk commands, mutating external/MCP tools, and
+    `codemode`. Background timer/alert wakes stay conservative (`default` fallback).
+  - `default` *(aliases: `manual`, `strict`)*: read-only builtins, read-only MCP tools, safe
+    read-only shell commands, and isolated-worktree edits/allowlisted builds only; prompts on other
+    mutations.
+  - `accept-edits`: auto-allows local file edits outside sensitive paths; prompts on non-readonly
+    `bash` and external tools.
+  - `plan`: strict read-only inspection (denies all mutations without prompting).
+  - `dont-ask`: fail-closed non-interactive mode (denies anything not pre-authorized).
+  - `bypass` *(legacy alias: `trust-owner`)*: skips prompts on direct Owner turns while still
+    enforcing explicit `deny` rules, clamping background wakes to `auto`, and preserving
+    `GuestOncall` isolation.
+- **Remembering rules from Feishu / CLI:** Safe deferred calls include a **"📌 记住规则"** button
+  (or `pi approve <id> --remember`) that atomically appends the narrow rule (such as
+  `Bash(cargo test *)` or `mcp__feishu__create_doc`) to `~/.pi/agent/settings.json`
+  `permissions.allow` and hot-enables it immediately across active sessions. High-risk commands
+  (`git push`, `rm -rf`, `.env`, arbitrary shell scripts) remain one-time approval only.
+- Legacy `"daemon": { "permissionMode": ... }` in `channels.json` continues to work (precedence:
+  CLI/env > `channels.json` > `settings.json` `permissions.defaultMode` > `auto`) and hot-reloads
+  on `pi daemon reload`.
 - Set `"domain": "lark"` for international Lark (`https://open.larksuite.com`) or an `http(s)://`
   custom base URL for internal proxies/testing.
 - Inline `"appSecret"` is accepted inside the `0600` file when `"appSecretEnv"` is omitted.
