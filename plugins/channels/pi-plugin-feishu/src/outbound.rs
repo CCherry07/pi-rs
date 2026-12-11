@@ -568,8 +568,20 @@ impl FeishuOutbound {
                     };
 
                     match (replace_res, close_res) {
-                        (Err(err), _) => return Err(err.to_delivery_error()),
-                        (Ok(()), Err(err)) => return Err(err.to_delivery_error()),
+                        (Err(err), _) => {
+                            if !active.streaming_closed {
+                                active.completed = true;
+                                active.last_update_at = Instant::now();
+                                slot.active = Some(active);
+                            }
+                            return Err(err.to_delivery_error());
+                        }
+                        (Ok(()), Err(err)) => {
+                            active.completed = true;
+                            active.last_update_at = Instant::now();
+                            slot.active = Some(active);
+                            return Err(err.to_delivery_error());
+                        }
                         (Ok(()), Ok(())) => active.message_id,
                     }
                 }
@@ -2330,5 +2342,104 @@ mod tests {
             .expect_err("CardKit mode must return error on 403 instead of falling back to PATCH");
         assert!(matches!(err, ChannelDeliveryError::Permanent { .. }));
         assert!(!outbound_strict.should_use_patch_mode());
+    }
+
+    #[tokio::test]
+    async fn direct_reply_preserves_slot_when_settings_close_fails_so_retry_replaces_in_place_and_closes()
+     {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("direct-reply-close-retry");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        let (_abort, signal) = AbortHandle::new();
+
+        let thread = ThreadKey::new("feishu", "oc_direct_close_retry");
+        let target = LiveProgressTarget {
+            thread: thread.clone(),
+            external_message_id: None,
+            run_id: "run-dr-close-retry".to_owned(),
+        };
+
+        // 1. Start active CardKit streaming card (creates card_1 + sends om_sent_1).
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        // 2. First DirectReply attempt: PUT /cards/card_1 succeeds, PATCH /cards/card_1/settings fails with 500.
+        state.fail_next_settings_patch.store(true, Ordering::SeqCst);
+        let first_err = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-dr-retry-1",
+                    thread.clone(),
+                    OutboundLevel::DirectReply,
+                    "Final reply content",
+                ),
+                signal.clone(),
+            )
+            .await
+            .expect_err("first DirectReply must surface PATCH /settings 500 error");
+        assert!(matches!(first_err, ChannelDeliveryError::Retryable { .. }));
+
+        // 3. Outbox retries DirectReply: MUST replace card_1 in-place (NO duplicate POST /im/v1/messages)
+        //    and retry PATCH /cards/card_1/settings to success with strictly increasing sequence!
+        let receipt = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-dr-retry-1",
+                    thread,
+                    OutboundLevel::DirectReply,
+                    "Final reply content",
+                ),
+                signal,
+            )
+            .await
+            .expect("retried DirectReply must replace in-place and close streaming_mode");
+        assert_eq!(
+            receipt.external_message_id.as_deref(),
+            Some("om_sent_1"),
+            "retried DirectReply must reuse om_sent_1 instead of posting a duplicate message"
+        );
+
+        let calls = state.calls().await;
+        let sent_messages: Vec<&RecordedCall> = calls
+            .iter()
+            .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+            .collect();
+        assert_eq!(
+            sent_messages.len(),
+            1,
+            "retried DirectReply must NOT post a duplicate message via POST /im/v1/messages"
+        );
+
+        let settings_calls: Vec<&RecordedCall> = calls
+            .iter()
+            .filter(|c| {
+                c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_1/settings"
+            })
+            .collect();
+        assert_eq!(
+            settings_calls.len(),
+            2,
+            "retried DirectReply must retry PATCH /cards/card_1/settings"
+        );
+        let seq1 = settings_calls[0].body["sequence"].as_i64().unwrap();
+        let seq2 = settings_calls[1].body["sequence"].as_i64().unwrap();
+        assert!(
+            seq2 > seq1,
+            "retried close sequence must increase: {seq1} -> {seq2}"
+        );
+        let settings_json: Value =
+            serde_json::from_str(settings_calls[1].body["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(settings_json["config"]["streaming_mode"], false);
     }
 }
