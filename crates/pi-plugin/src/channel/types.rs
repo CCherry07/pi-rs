@@ -369,6 +369,29 @@ pub struct OutboundActionButton {
     pub action: Option<ApprovalAction>,
 }
 
+/// Coarse semantic classification for a channel-neutral [`OutboundAttachment`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutboundAttachmentKind {
+    Image,
+    #[default]
+    File,
+}
+
+/// Channel-neutral outbound attachment reference queued by the daemon for channel delivery.
+///
+/// Carries only a canonicalized local filesystem path — raw media bytes or base64 blobs
+/// are never stored in the Outbox database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundAttachment {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub kind: OutboundAttachmentKind,
+}
+
 /// Durable Outbox item dispatched to [`ChannelPlugin::deliver`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,6 +409,8 @@ pub struct OutboundDelivery {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<OutboundActionButton>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +433,7 @@ impl OutboundDelivery {
             reply_to_message_id: None,
             approval_id: None,
             actions: Vec::new(),
+            attachments: Vec::new(),
             topic_key: None,
             workspace: None,
         }
@@ -418,6 +444,11 @@ impl OutboundDelivery {
         self
     }
 
+    pub fn with_reply_to_message_id(mut self, reply_to_message_id: impl Into<String>) -> Self {
+        self.reply_to_message_id = Some(reply_to_message_id.into());
+        self
+    }
+
     pub fn with_approval_id(mut self, approval_id: impl Into<String>) -> Self {
         self.approval_id = Some(approval_id.into());
         self
@@ -425,6 +456,11 @@ impl OutboundDelivery {
 
     pub fn with_actions(mut self, actions: Vec<OutboundActionButton>) -> Self {
         self.actions = actions;
+        self
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<OutboundAttachment>) -> Self {
+        self.attachments = attachments;
         self
     }
 
@@ -733,5 +769,70 @@ pub trait ChannelPlugin: Send + Sync {
     ) -> std::result::Result<Vec<ThreadContextMessage>, ChannelDeliveryError> {
         let _ = (thread, limit, signal);
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_attachment_and_delivery_serde_roundtrip() {
+        let bare = OutboundDelivery::new(
+            "del-1",
+            ThreadKey::new("test-channel", "conv-1"),
+            OutboundLevel::DirectReply,
+            "plain reply",
+        );
+        let bare_json = serde_json::to_value(&bare).expect("serialize bare delivery");
+        assert!(
+            bare_json.get("attachments").is_none(),
+            "empty attachments must be omitted during serialization"
+        );
+        let decoded_bare: OutboundDelivery =
+            serde_json::from_value(bare_json).expect("deserialize bare delivery");
+        assert_eq!(decoded_bare, bare);
+
+        let attachments = vec![
+            OutboundAttachment {
+                name: "plot.png".to_owned(),
+                path: "/tmp/plot.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                kind: OutboundAttachmentKind::Image,
+            },
+            OutboundAttachment {
+                name: "dump.bin".to_owned(),
+                path: "/tmp/dump.bin".to_owned(),
+                mime_type: None,
+                kind: OutboundAttachmentKind::File,
+            },
+        ];
+        let rich = OutboundDelivery::new(
+            "del-2",
+            ThreadKey::thread("test-channel", "conv-1", "root-1"),
+            OutboundLevel::Urgent,
+            "with attachments",
+        )
+        .with_reply_to_message_id("msg-9")
+        .with_attachments(attachments.clone());
+
+        let rich_json = serde_json::to_value(&rich).expect("serialize rich delivery");
+        assert_eq!(rich_json["replyToMessageId"], "msg-9");
+        assert_eq!(rich_json["attachments"][0]["kind"], "image");
+        assert_eq!(rich_json["attachments"][0]["mimeType"], "image/png");
+        assert_eq!(rich_json["attachments"][1]["kind"], "file");
+        assert!(rich_json["attachments"][1].get("mimeType").is_none());
+
+        let roundtripped: OutboundDelivery =
+            serde_json::from_value(rich_json).expect("deserialize rich delivery");
+        assert_eq!(roundtripped, rich);
+        assert_eq!(roundtripped.attachments, attachments);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn channel_plugin_abi_version_is_bumped_to_2_while_native_abi_stays_45() {
+        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 2);
+        assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
     }
 }

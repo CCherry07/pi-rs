@@ -10,7 +10,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// Version of the trusted Rust-ABI plugin contract.
 ///
 /// ABI 45 adds daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
-/// `CHANNEL_PLUGIN_ABI_VERSION = 1`, `NativePluginDescriptorV1::channel_abi_version`, and
+/// `CHANNEL_PLUGIN_ABI_VERSION`, `NativePluginDescriptorV1::channel_abi_version`, and
 /// `ChannelPluginCreateV45`).
 /// ABI 44 exposes `SessionContext::context_budget()` and `SessionContext::pending_messages()`
 /// on the domain-neutral session capability surface.
@@ -81,7 +81,10 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 45;
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
 pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 2;
 /// Daemon touchpoint channel plugin ABI version.
-pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 1;
+///
+/// ABI 2 adds channel-neutral outbound attachments (`OutboundAttachment`, `OutboundAttachmentKind`,
+/// and `OutboundDelivery::attachments`).
+pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 2;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 /// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
 pub const RATATUI_BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_RATATUI_FINGERPRINT");

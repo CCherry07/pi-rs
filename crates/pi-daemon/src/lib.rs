@@ -66,8 +66,10 @@ pub use timers::{
     apply_chain_depth_to_environment, effective_chain_depth_for_claim, timer_dedupe_key,
 };
 pub use tools::{
-    CHANNEL_THREAD_CONTEXT_TOOL_NAME, ChannelThreadContextTool, OUTBOX_SEND_TOOL_NAME,
-    OutboxAttachmentRef, OutboxSendTool, channel_thread_context_tool, outbox_send_tool,
+    CHANNEL_THREAD_CONTEXT_TOOL_NAME, ChannelThreadContextTool, MAX_OUTBOUND_ATTACHMENTS,
+    MAX_OUTBOUND_FILE_BYTES, MAX_OUTBOUND_IMAGE_BYTES, OUTBOX_SEND_TOOL_NAME, OutboxAttachmentRef,
+    OutboxSendTool, channel_thread_context_tool, outbox_send_tool,
+    validate_outbound_attachment_path,
 };
 pub use webhook_channel::{
     LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, WebhookInboundRequest,

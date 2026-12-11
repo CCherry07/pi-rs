@@ -15,6 +15,7 @@ pub use types::{
     ApprovalAction, ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelPrincipal,
     ChannelRuntimeContext, ControlAction, InboundAttachment, InboundEnvelope, InboundKind,
     InboxAdmitError, InboxReceipt, InboxSink, LiveProgressTarget, OutboundActionButton,
-    OutboundButtonStyle, OutboundDelivery, OutboundLevel, OutboundReceipt, ReplyPolicy,
-    RunProgressStage, RunProgressView, ThreadContextMessage, ThreadKey,
+    OutboundAttachment, OutboundAttachmentKind, OutboundButtonStyle, OutboundDelivery,
+    OutboundLevel, OutboundReceipt, ReplyPolicy, RunProgressStage, RunProgressView,
+    ThreadContextMessage, ThreadKey,
 };

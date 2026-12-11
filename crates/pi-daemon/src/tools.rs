@@ -1,16 +1,28 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::channel::{ChannelPluginDriver, OutboundLevel, ThreadKey};
+use pi_plugin::channel::{
+    ChannelPluginDriver, OutboundAttachment, OutboundAttachmentKind, OutboundLevel, ThreadKey,
+};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
-use crate::{DurableOutbox, OutboxEnqueueRequest, OutboxTarget, RunOutboxContext};
+use crate::{DaemonError, DurableOutbox, OutboxEnqueueRequest, OutboxTarget, RunOutboxContext};
 
 pub const OUTBOX_SEND_TOOL_NAME: &str = "outbox_send";
 pub const CHANNEL_THREAD_CONTEXT_TOOL_NAME: &str = "channel_thread_context";
+
+/// Maximum permitted byte size for an outbound image attachment (10 MiB).
+pub const MAX_OUTBOUND_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum permitted byte size for an outbound non-image file attachment (30 MiB).
+pub const MAX_OUTBOUND_FILE_BYTES: u64 = 30 * 1024 * 1024;
+/// Maximum permitted number of attachments per outbound message.
+pub const MAX_OUTBOUND_ATTACHMENTS: usize = 8;
 
 const DEFAULT_THREAD_CONTEXT_LIMIT: usize = 20;
 const MAX_THREAD_CONTEXT_LIMIT: usize = 100;
@@ -24,6 +36,321 @@ pub struct OutboxAttachmentRef {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Validates a local file path for outbound channel attachment delivery (fail-closed).
+///
+/// Canonicalizes `raw_path` via [`std::fs::canonicalize`] *before* checking the explicit
+/// sensitive-path denylist and `allowed_roots` containment, enforces a non-empty regular file,
+/// infers [`OutboundAttachmentKind`] and MIME type from magic header/extension, and checks
+/// [`MAX_OUTBOUND_IMAGE_BYTES`] / [`MAX_OUTBOUND_FILE_BYTES`].
+pub fn validate_outbound_attachment_path(
+    raw_path: &str,
+    name: &str,
+    allowed_roots: &[PathBuf],
+    agent_dir: Option<&Path>,
+) -> Result<OutboundAttachment, DaemonError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(DaemonError::InvalidInput(
+            "outbound attachment `name` must not be empty".to_owned(),
+        ));
+    }
+    let trimmed_path = raw_path.trim();
+    if trimmed_path.is_empty() || trimmed_path.contains('\0') {
+        return Err(DaemonError::InvalidInput(
+            "outbound attachment `path` must be a non-empty valid path".to_owned(),
+        ));
+    }
+
+    let canonical_path = fs::canonicalize(Path::new(trimmed_path)).map_err(|error| {
+        DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` path could not be resolved: {error}"
+        ))
+    })?;
+
+    if is_sensitive_attachment_path(&canonical_path, agent_dir) {
+        return Err(DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` resolves to a denied sensitive path"
+        )));
+    }
+
+    if allowed_roots.is_empty() {
+        return Err(DaemonError::InvalidInput(
+            "outbound attachments are denied because no allowed attachment roots are configured"
+                .to_owned(),
+        ));
+    }
+    let inside_allowed_root = allowed_roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|canonical_root| canonical_path.starts_with(&canonical_root));
+    if !inside_allowed_root {
+        return Err(DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` resolves outside allowed attachment roots"
+        )));
+    }
+
+    let metadata = fs::metadata(&canonical_path).map_err(|error| {
+        DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` metadata unreadable: {error}"
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` must reference a regular file"
+        )));
+    }
+    let size_bytes = metadata.len();
+    if size_bytes == 0 {
+        return Err(DaemonError::InvalidInput(format!(
+            "outbound attachment `{trimmed_name}` must not be empty (0 bytes)"
+        )));
+    }
+
+    let mut header = [0u8; 16];
+    let header_len = {
+        let mut file = fs::File::open(&canonical_path).map_err(|error| {
+            DaemonError::InvalidInput(format!(
+                "outbound attachment `{trimmed_name}` cannot be opened for inspection: {error}"
+            ))
+        })?;
+        file.read(&mut header).map_err(|error| {
+            DaemonError::InvalidInput(format!(
+                "outbound attachment `{trimmed_name}` header could not be read: {error}"
+            ))
+        })?
+    };
+
+    let (kind, mime_type) =
+        classify_outbound_attachment(&header[..header_len], &canonical_path, trimmed_name);
+    let max_bytes = match kind {
+        OutboundAttachmentKind::Image => MAX_OUTBOUND_IMAGE_BYTES,
+        OutboundAttachmentKind::File => MAX_OUTBOUND_FILE_BYTES,
+    };
+    if size_bytes > max_bytes {
+        let kind_label = match kind {
+            OutboundAttachmentKind::Image => "image",
+            OutboundAttachmentKind::File => "file",
+        };
+        return Err(DaemonError::InvalidInput(format!(
+            "outbound {kind_label} attachment `{trimmed_name}` is {size_bytes} bytes, exceeding the {max_bytes}-byte limit"
+        )));
+    }
+
+    let canonical_utf8 = canonical_path
+        .to_str()
+        .ok_or_else(|| {
+            DaemonError::InvalidInput(format!(
+                "outbound attachment `{trimmed_name}` resolved to a non-UTF-8 path"
+            ))
+        })?
+        .to_owned();
+
+    Ok(OutboundAttachment {
+        name: trimmed_name.to_owned(),
+        path: canonical_utf8,
+        mime_type,
+        kind,
+    })
+}
+
+fn is_sensitive_attachment_path(canonical_path: &Path, agent_dir: Option<&Path>) -> bool {
+    let normal_components: Vec<String> = canonical_path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    if normal_components
+        .iter()
+        .any(|part| part == ".ssh" || part == ".aws")
+    {
+        return true;
+    }
+
+    if let Some(file_name) = normal_components.last().map(String::as_str)
+        && (file_name.starts_with(".env")
+            || matches!(file_name, "auth.json" | "mcp-auth.json" | "channels.json"))
+    {
+        return true;
+    }
+
+    if normal_components.len() >= 2 {
+        let parent = normal_components[normal_components.len() - 2].as_str();
+        let file = normal_components[normal_components.len() - 1].as_str();
+        if parent == "daemon"
+            && matches!(
+                file,
+                "state.db" | "state.db-wal" | "state.db-shm" | "daemon.lock"
+            )
+        {
+            return true;
+        }
+    }
+
+    for idx in 0..normal_components.len().saturating_sub(2) {
+        if normal_components[idx] == ".pi" && normal_components[idx + 1] == "agent" {
+            let tail: Vec<&str> = normal_components[idx + 2..]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if is_sensitive_agent_dir_relative(&tail) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(dir) = agent_dir {
+        let resolved_agent_dir = canonicalize_or_best_prefix(dir);
+        if let Ok(rel) = canonical_path.strip_prefix(&resolved_agent_dir) {
+            let rel_parts: Vec<String> = rel
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            let rel_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+            if is_sensitive_agent_dir_relative(&rel_refs) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_sensitive_agent_dir_relative(rel_components: &[&str]) -> bool {
+    matches!(
+        rel_components,
+        ["auth.json"]
+            | ["mcp-auth.json"]
+            | ["channels.json"]
+            | [
+                "daemon",
+                "state.db" | "state.db-wal" | "state.db-shm" | "daemon.lock"
+            ]
+    )
+}
+
+fn canonicalize_or_best_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut current = path.to_path_buf();
+    let mut tail = Vec::new();
+    while let Some(file_name) = current.file_name().map(std::ffi::OsStr::to_os_string) {
+        if let Some(parent) = current.parent() {
+            tail.push(file_name);
+            current = parent.to_path_buf();
+            if let Ok(mut canonical_ancestor) = fs::canonicalize(&current) {
+                for segment in tail.into_iter().rev() {
+                    canonical_ancestor.push(segment);
+                }
+                return canonical_ancestor;
+            }
+        } else {
+            break;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn classify_outbound_attachment(
+    header: &[u8],
+    canonical_path: &Path,
+    name: &str,
+) -> (OutboundAttachmentKind, Option<String>) {
+    if let Some(mime) = detect_image_mime_from_magic(header) {
+        return (OutboundAttachmentKind::Image, Some(mime.to_owned()));
+    }
+
+    let ext = canonical_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .or_else(|| Path::new(name).extension().and_then(|e| e.to_str()))
+        .map(str::to_ascii_lowercase);
+
+    if let Some(ext_str) = ext.as_deref() {
+        if let Some(mime) = detect_image_mime_from_extension(ext_str) {
+            return (OutboundAttachmentKind::Image, Some(mime.to_owned()));
+        }
+        if let Some(mime) = detect_file_mime_from_extension(ext_str) {
+            return (OutboundAttachmentKind::File, Some(mime.to_owned()));
+        }
+    }
+
+    (OutboundAttachmentKind::File, None)
+}
+
+fn detect_image_mime_from_magic(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if header.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || header.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        return Some("image/tiff");
+    }
+    if header.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("image/x-icon");
+    }
+    None
+}
+
+fn detect_image_mime_from_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn detect_file_mime_from_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "pdf" => Some("application/pdf"),
+        "txt" | "log" => Some("text/plain"),
+        "md" | "markdown" => Some("text/markdown"),
+        "json" => Some("application/json"),
+        "csv" => Some("text/csv"),
+        "html" | "htm" => Some("text/html"),
+        "xml" => Some("application/xml"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "toml" => Some("application/toml"),
+        "svg" => Some("image/svg+xml"),
+        "zip" => Some("application/zip"),
+        "gz" | "gzip" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "mp4" => Some("video/mp4"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -70,6 +397,13 @@ impl OutboxSendArgs {
             if attachment.name.trim().is_empty() {
                 return Err(ToolError::InvalidArguments(
                     "outbox_send attachment `name` must not be empty".to_owned(),
+                ));
+            }
+            if let Some(path) = attachment.path.as_deref()
+                && path.trim().is_empty()
+            {
+                return Err(ToolError::InvalidArguments(
+                    "outbox_send attachment `path` must not be empty when provided".to_owned(),
                 ));
             }
         }
@@ -141,6 +475,7 @@ impl Tool for OutboxSendTool {
                         },
                         "attachments": {
                             "type": "array",
+                            "maxItems": MAX_OUTBOUND_ATTACHMENTS,
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
@@ -148,7 +483,11 @@ impl Tool for OutboxSendTool {
                                 "properties": {
                                     "name": { "type": "string" },
                                     "summary": { "type": "string" },
-                                    "reference": { "type": "string" }
+                                    "reference": { "type": "string" },
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Optional local file path inside an allowed attachment root to upload and attach (Owner sessions only; images <= 10 MiB, files <= 30 MiB)."
+                                    }
                                 }
                             }
                         }
@@ -180,10 +519,64 @@ impl Tool for OutboxSendTool {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let args = OutboxSendArgs::parse(&input)?;
 
+        if args.attachments.len() > MAX_OUTBOUND_ATTACHMENTS {
+            return Err(ToolError::Execution(format!(
+                "outbox_send accepts at most {MAX_OUTBOUND_ATTACHMENTS} attachments per message (got {})",
+                args.attachments.len()
+            )));
+        }
+
+        let active_run_ctx = context
+            .env()
+            .get::<RunOutboxContext>()
+            .or(self.default_run_context.as_ref());
+
+        let mut outbound_attachments = Vec::new();
+        let mut text_notes: Vec<&OutboxAttachmentRef> = Vec::new();
+        for attachment in &args.attachments {
+            if let Some(raw_path) = attachment.path.as_deref() {
+                let Some(run_ctx) = active_run_ctx else {
+                    return Err(ToolError::Execution(
+                        "outbox_send file attachments require an active Owner run context with allowed attachment roots"
+                            .to_owned(),
+                    ));
+                };
+                if run_ctx.access_profile().is_guest_oncall() {
+                    return Err(ToolError::Execution(
+                        "guest oncall sessions are not permitted to send local file attachments via outbox_send"
+                            .to_owned(),
+                    ));
+                }
+                let validated = validate_outbound_attachment_path(
+                    raw_path,
+                    &attachment.name,
+                    run_ctx.allowed_attachment_roots(),
+                    run_ctx.agent_dir(),
+                )
+                .map_err(|err| ToolError::Execution(err.to_string()))?;
+                outbound_attachments.push(validated);
+                if attachment
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    || attachment
+                        .reference
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    text_notes.push(attachment);
+                }
+            } else {
+                text_notes.push(attachment);
+            }
+        }
+
         let mut rendered_body = args.body;
-        if !args.attachments.is_empty() {
+        if !text_notes.is_empty() {
             rendered_body.push_str("\n\nAttachments:");
-            for attachment in &args.attachments {
+            for attachment in text_notes {
                 rendered_body.push_str("\n- ");
                 rendered_body.push_str(attachment.name.trim());
                 if let Some(summary) = attachment
@@ -208,10 +601,6 @@ impl Tool for OutboxSendTool {
             }
         }
 
-        let active_run_ctx = context
-            .env()
-            .get::<RunOutboxContext>()
-            .or(self.default_run_context.as_ref());
         let initial_target = active_run_ctx.map_or(OutboxTarget::DefaultOwner, |run_ctx| {
             run_ctx.target().clone()
         });
@@ -229,6 +618,9 @@ impl Tool for OutboxSendTool {
         }
         if let Some(workspace) = args.workspace {
             request = request.with_workspace(workspace);
+        }
+        if !outbound_attachments.is_empty() {
+            request = request.with_attachments(outbound_attachments);
         }
 
         let now_ms = active_run_ctx.map_or_else(
@@ -712,5 +1104,421 @@ mod tests {
                 .is_err(),
             "GuestOncall must not route outbox messages to another thread"
         );
+    }
+
+    #[tokio::test]
+    async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks_and_guest_oncall()
+    {
+        use pi_plugin::channel::{OutboundAttachment, OutboundAttachmentKind};
+        use std::io::Write;
+
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let outbox = DurableOutbox::new(store, pairing);
+
+        let owner_dm = ThreadKey::new("local-webhook", "owner-dm");
+        outbox
+            .pairing()
+            .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
+            .expect("bind owner route");
+
+        let ws_root = sandbox.path().join("workspace");
+        std::fs::create_dir_all(&ws_root).expect("create workspace dir");
+
+        // Create a valid PNG inside the allowed workspace root.
+        let valid_png = ws_root.join("chart.png");
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        std::fs::write(&valid_png, png_bytes).expect("write valid png");
+
+        // Create a valid regular file inside the allowed workspace root.
+        let valid_log = ws_root.join("report.txt");
+        std::fs::write(&valid_log, b"all checks green\n").expect("write valid txt");
+
+        let send_tool = OutboxSendTool::new(outbox.clone());
+        let (_abort, signal) = AbortHandle::new();
+
+        // 1. GuestOncall calling outbox_send with any attachment `path` must hard-deny with
+        //    Err(ToolError::Execution(..)) and insert 0 outbox_items rows.
+        let oncall_thread = ThreadKey::thread("local-webhook", "group-oncall", "topic-1");
+        let guest_ctx = RunOutboxContext::conversational(oncall_thread)
+            .with_access_profile(AccessProfile::guest_oncall("svc-checkout"))
+            .with_allowed_attachment_roots(vec![ws_root.clone()])
+            .with_agent_dir(agent_dir.clone())
+            .with_now_ms(2_000);
+        let (guest_updates, _guest_rx) = ToolUpdateSink::channel();
+        let guest_args = pi_core::json::parse_raw_value(
+            &serde_json::to_vec(&json!({
+                "level": "digest",
+                "body": "Trying to attach workspace screenshot from guest session",
+                "attachments": [{
+                    "name": "a.png",
+                    "path": valid_png.to_string_lossy()
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let guest_err = send_tool
+            .execute(
+                ToolContext::standalone(signal.clone())
+                    .with_env(Environment::empty().with_extension(guest_ctx)),
+                ToolCallId::from("guest-attach-1"),
+                guest_args,
+                guest_updates,
+            )
+            .await
+            .expect_err("GuestOncall must not send file attachments");
+        assert!(
+            matches!(guest_err, ToolError::Execution(_)),
+            "expected ToolError::Execution for GuestOncall attachment denial, got: {guest_err:?}"
+        );
+        assert_eq!(
+            outbox.list_records().expect("list records").len(),
+            0,
+            "denied GuestOncall send must insert 0 outbox_items rows"
+        );
+
+        // 2. Owner passing symlink escapes, sensitive files, empty file, oversized image/file,
+        //    or 9 attachments must all fail closed with 0 outbox_items rows inserted.
+        let owner_ctx = RunOutboxContext::conversational(owner_dm.clone())
+            .with_allowed_attachment_roots(vec![ws_root.clone()])
+            .with_agent_dir(agent_dir.clone())
+            .with_now_ms(2_100);
+
+        let outside_dir = sandbox.path().join("outside");
+        let fake_ssh = outside_dir.join(".ssh");
+        std::fs::create_dir_all(&fake_ssh).expect("create fake .ssh");
+        let ssh_key = fake_ssh.join("id_rsa");
+        std::fs::write(&ssh_key, b"PRIVATE KEY MATERIAL").expect("write fake id_rsa");
+
+        let fake_aws = outside_dir.join(".aws");
+        std::fs::create_dir_all(&fake_aws).expect("create fake .aws");
+        let aws_creds = fake_aws.join("credentials");
+        std::fs::write(&aws_creds, b"[default]\naws_secret_access_key=xxx").expect("write aws");
+
+        let channels_json = agent_dir.join("channels.json");
+        std::fs::write(&channels_json, b"{\"secret\":\"x\"}").expect("write channels.json");
+        let auth_json = agent_dir.join("auth.json");
+        std::fs::write(&auth_json, b"{\"token\":\"y\"}").expect("write auth.json");
+        let mcp_auth_json = agent_dir.join("mcp-auth.json");
+        std::fs::write(&mcp_auth_json, b"{\"token\":\"z\"}").expect("write mcp-auth.json");
+        let state_db = dir.state_db_path();
+
+        let ws_dotenv = ws_root.join(".env");
+        std::fs::write(&ws_dotenv, b"API_KEY=secret").expect("write .env");
+        let ws_dotenv_prod = ws_root.join(".env.production");
+        std::fs::write(&ws_dotenv_prod, b"API_KEY=prod-secret").expect("write .env.production");
+
+        let outside_plain = outside_dir.join("notes.txt");
+        std::fs::write(&outside_plain, b"outside root file").expect("write outside file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&ssh_key, ws_root.join("link_ssh.txt")).expect("symlink ssh");
+            symlink(&aws_creds, ws_root.join("link_aws.txt")).expect("symlink aws");
+            symlink(&channels_json, ws_root.join("link_channels.txt")).expect("symlink channels");
+            symlink(&auth_json, ws_root.join("link_auth.txt")).expect("symlink auth");
+            symlink(&mcp_auth_json, ws_root.join("link_mcp_auth.txt")).expect("symlink mcp-auth");
+            symlink(&state_db, ws_root.join("link_state_db.txt")).expect("symlink state.db");
+            symlink(&outside_plain, ws_root.join("link_outside.txt")).expect("symlink outside");
+        }
+
+        let empty_file = ws_root.join("empty.png");
+        std::fs::write(&empty_file, b"").expect("write empty file");
+
+        let huge_image = ws_root.join("huge.png");
+        {
+            let mut f = std::fs::File::create(&huge_image).expect("create huge png");
+            f.write_all(png_bytes).expect("write png header");
+            f.set_len(MAX_OUTBOUND_IMAGE_BYTES + 1)
+                .expect("extend huge png past 10 MiB");
+        }
+
+        let huge_file = ws_root.join("huge.bin");
+        {
+            let mut f = std::fs::File::create(&huge_file).expect("create huge bin");
+            f.write_all(b"DATA").expect("write bin header");
+            f.set_len(MAX_OUTBOUND_FILE_BYTES + 1)
+                .expect("extend huge file past 30 MiB");
+        }
+
+        let mut blocked_paths = vec![
+            ws_root.clone(),
+            ws_dotenv.clone(),
+            ws_dotenv_prod.clone(),
+            empty_file.clone(),
+            huge_image.clone(),
+            huge_file.clone(),
+            outside_plain.clone(),
+            channels_json.clone(),
+            auth_json.clone(),
+            mcp_auth_json.clone(),
+            state_db.clone(),
+        ];
+        #[cfg(unix)]
+        blocked_paths.extend([
+            ws_root.join("link_ssh.txt"),
+            ws_root.join("link_aws.txt"),
+            ws_root.join("link_channels.txt"),
+            ws_root.join("link_auth.txt"),
+            ws_root.join("link_mcp_auth.txt"),
+            ws_root.join("link_state_db.txt"),
+            ws_root.join("link_outside.txt"),
+        ]);
+
+        for (idx, blocked_path) in blocked_paths.iter().enumerate() {
+            let (u, _rx) = ToolUpdateSink::channel();
+            let args = pi_core::json::parse_raw_value(
+                &serde_json::to_vec(&json!({
+                    "level": "urgent",
+                    "body": "Attempting blocked attachment",
+                    "attachments": [{
+                        "name": format!("blocked-{idx}"),
+                        "path": blocked_path.to_string_lossy()
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let res = send_tool
+                .execute(
+                    ToolContext::standalone(signal.clone())
+                        .with_env(Environment::empty().with_extension(owner_ctx.clone())),
+                    ToolCallId::from(format!("owner-blocked-{idx}")),
+                    args,
+                    u,
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "expected blocked attachment {} to fail closed",
+                blocked_path.display()
+            );
+        }
+
+        // 9 attachments (> MAX_OUTBOUND_ATTACHMENTS = 8) must fail closed.
+        let nine_attachments: Vec<serde_json::Value> = (0..9)
+            .map(|i| {
+                json!({
+                    "name": format!("chart-{i}.png"),
+                    "path": valid_png.to_string_lossy()
+                })
+            })
+            .collect();
+        let (u9, _rx9) = ToolUpdateSink::channel();
+        let nine_args = pi_core::json::parse_raw_value(
+            &serde_json::to_vec(&json!({
+                "level": "digest",
+                "body": "Too many attachments",
+                "attachments": nine_attachments
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let nine_res = send_tool
+            .execute(
+                ToolContext::standalone(signal.clone())
+                    .with_env(Environment::empty().with_extension(owner_ctx.clone())),
+                ToolCallId::from("owner-nine"),
+                nine_args,
+                u9,
+            )
+            .await;
+        assert!(
+            nine_res.is_err(),
+            "9 attachments must be rejected (max {MAX_OUTBOUND_ATTACHMENTS})"
+        );
+
+        assert_eq!(
+            outbox.list_records().expect("list records").len(),
+            0,
+            "all rejected owner sends must leave 0 outbox_items rows"
+        );
+
+        // Also verify explicit sensitive denylist works even when agent_dir is None and
+        // sensitive filenames appear inside an allowed root.
+        let ws_auth = ws_root.join("auth.json");
+        std::fs::write(&ws_auth, b"{}").expect("write ws auth.json");
+        let ws_mcp_auth = ws_root.join("mcp-auth.json");
+        std::fs::write(&ws_mcp_auth, b"{}").expect("write ws mcp-auth.json");
+        let ws_channels = ws_root.join("channels.json");
+        std::fs::write(&ws_channels, b"{}").expect("write ws channels.json");
+        let ws_daemon_dir = ws_root.join("daemon");
+        std::fs::create_dir_all(&ws_daemon_dir).expect("create ws daemon dir");
+        let ws_state_db = ws_daemon_dir.join("state.db");
+        std::fs::write(&ws_state_db, b"sqlite").expect("write ws daemon/state.db");
+        for sensitive in [&ws_auth, &ws_mcp_auth, &ws_channels, &ws_state_db] {
+            assert!(
+                validate_outbound_attachment_path(
+                    sensitive.to_str().unwrap(),
+                    "secret",
+                    std::slice::from_ref(&ws_root),
+                    None,
+                )
+                .is_err(),
+                "sensitive path {} must be denied even with agent_dir = None",
+                sensitive.display()
+            );
+        }
+
+        // Verify 15 MiB non-image file succeeds (<= 30 MiB) while 11 MiB PNG renamed to `.bin`
+        // still fails the 10 MiB image cap via magic-header sniffing, and `<agent_dir>/daemon/attachments`
+        // is allowed when explicitly rooted.
+        let medium_file = ws_root.join("archive.bin");
+        {
+            let mut f = std::fs::File::create(&medium_file).expect("create medium bin");
+            f.write_all(b"ARCHIVE").expect("write header");
+            f.set_len(15 * 1024 * 1024).expect("set 15 MiB length");
+        }
+        let validated_medium = validate_outbound_attachment_path(
+            medium_file.to_str().unwrap(),
+            "archive.bin",
+            std::slice::from_ref(&ws_root),
+            Some(&agent_dir),
+        )
+        .expect("15 MiB regular file must pass 30 MiB file cap");
+        assert_eq!(validated_medium.kind, OutboundAttachmentKind::File);
+
+        let disguised_png = ws_root.join("disguised.bin");
+        {
+            let mut f = std::fs::File::create(&disguised_png).expect("create disguised png");
+            f.write_all(png_bytes).expect("write png magic");
+            f.set_len(MAX_OUTBOUND_IMAGE_BYTES + 1)
+                .expect("extend past 10 MiB");
+        }
+        assert!(
+            validate_outbound_attachment_path(
+                disguised_png.to_str().unwrap(),
+                "disguised.bin",
+                std::slice::from_ref(&ws_root),
+                Some(&agent_dir),
+            )
+            .is_err(),
+            "PNG magic bytes must enforce the 10 MiB image cap regardless of extension"
+        );
+
+        let staged_dir = agent_dir.join("daemon").join("attachments").join("ch1");
+        std::fs::create_dir_all(&staged_dir).expect("create staged attachments dir");
+        let staged_png = staged_dir.join("in.png");
+        std::fs::write(&staged_png, png_bytes).expect("write staged png");
+        let validated_staged = validate_outbound_attachment_path(
+            staged_png.to_str().unwrap(),
+            "in.png",
+            &[agent_dir.join("daemon").join("attachments")],
+            Some(&agent_dir),
+        )
+        .expect("staged file under <agent_dir>/daemon/attachments must be permitted");
+        assert_eq!(validated_staged.kind, OutboundAttachmentKind::Image);
+
+        // Verify Owner with no configured allowed_attachment_roots fails closed.
+        let no_roots_ctx = RunOutboxContext::conversational(owner_dm.clone()).with_now_ms(2_150);
+        assert!(
+            outbox
+                .enqueue_for_run(
+                    &no_roots_ctx,
+                    OutboxEnqueueRequest::to_thread(
+                        owner_dm.clone(),
+                        OutboundLevel::Urgent,
+                        "no roots",
+                    )
+                    .with_attachments(vec![OutboundAttachment {
+                        name: "chart.png".to_owned(),
+                        path: valid_png.to_string_lossy().into_owned(),
+                        mime_type: Some("image/png".to_owned()),
+                        kind: OutboundAttachmentKind::Image,
+                    }]),
+                    2_150,
+                )
+                .is_err(),
+            "Owner with empty allowed_attachment_roots must fail closed"
+        );
+
+        // Verify GuestOncall calling enqueue_for_run directly with attachments also fails closed.
+        let direct_guest_ctx =
+            RunOutboxContext::conversational(ThreadKey::thread("local-webhook", "g", "t"))
+                .with_access_profile(AccessProfile::guest_oncall("svc-checkout"))
+                .with_allowed_attachment_roots(vec![ws_root.clone()]);
+        assert!(
+            outbox
+                .enqueue_for_run(
+                    &direct_guest_ctx,
+                    OutboxEnqueueRequest::to_thread(
+                        ThreadKey::thread("local-webhook", "g", "t"),
+                        OutboundLevel::Digest,
+                        "direct guest attach",
+                    )
+                    .with_attachments(vec![OutboundAttachment {
+                        name: "chart.png".to_owned(),
+                        path: valid_png.to_string_lossy().into_owned(),
+                        mime_type: Some("image/png".to_owned()),
+                        kind: OutboundAttachmentKind::Image,
+                    }]),
+                    2_160,
+                )
+                .is_err(),
+            "GuestOncall calling enqueue_for_run directly with attachments must fail closed"
+        );
+
+        // 3. Owner sending a valid PNG + valid text file inside allowed roots succeeds,
+        //    persists canonical OutboundAttachment entries, and OutboxRecord::to_outbound_delivery carries them.
+        let (ok_u, _ok_rx) = ToolUpdateSink::channel();
+        let ok_args = pi_core::json::parse_raw_value(
+            &serde_json::to_vec(&json!({
+                "level": "urgent",
+                "title": "Latency chart",
+                "body": "Attached chart and diagnostic log.",
+                "attachments": [
+                    { "name": "chart.png", "path": valid_png.to_string_lossy() },
+                    { "name": "report.txt", "path": valid_log.to_string_lossy() }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ok_res = send_tool
+            .execute(
+                ToolContext::standalone(signal)
+                    .with_env(Environment::empty().with_extension(owner_ctx)),
+                ToolCallId::from("owner-valid-attach"),
+                ok_args,
+                ok_u,
+            )
+            .await
+            .expect("valid owner attachment send must succeed");
+        assert!(!ok_res.is_error);
+
+        let records = outbox.list_records().expect("list persisted records");
+        assert_eq!(records.len(), 1);
+        let canonical_png = std::fs::canonicalize(&valid_png)
+            .expect("canonical png")
+            .to_string_lossy()
+            .into_owned();
+        let canonical_log = std::fs::canonicalize(&valid_log)
+            .expect("canonical txt")
+            .to_string_lossy()
+            .into_owned();
+        let expected_attachments = vec![
+            OutboundAttachment {
+                name: "chart.png".to_owned(),
+                path: canonical_png,
+                mime_type: Some("image/png".to_owned()),
+                kind: OutboundAttachmentKind::Image,
+            },
+            OutboundAttachment {
+                name: "report.txt".to_owned(),
+                path: canonical_log,
+                mime_type: Some("text/plain".to_owned()),
+                kind: OutboundAttachmentKind::File,
+            },
+        ];
+        assert_eq!(records[0].attachments, expected_attachments);
+        let delivery = records[0]
+            .to_outbound_delivery()
+            .expect("to_outbound_delivery");
+        assert_eq!(delivery.attachments, expected_attachments);
     }
 }

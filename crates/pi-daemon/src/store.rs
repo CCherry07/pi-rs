@@ -7,7 +7,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use crate::{DaemonError, PrivateDaemonDir};
 
 /// Current `PRAGMA user_version` for `state.db`.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_V1_DDL: &str = "
 CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS outbox_items (
     reply_to_message_id TEXT,
     approval_id TEXT,
     actions_json TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     topic_key TEXT,
     workspace TEXT,
     status TEXT NOT NULL CHECK (
@@ -321,12 +322,32 @@ fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonError> {
 
     tx.execute_batch(SCHEMA_V1_DDL)
         .map_err(classify_sqlite_error)?;
+    if user_version < 2 && !table_has_column(&tx, "outbox_items", "attachments_json")? {
+        tx.execute_batch(
+            "ALTER TABLE outbox_items ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';",
+        )
+        .map_err(classify_sqlite_error)?;
+    }
     if user_version < SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(classify_sqlite_error)?;
     }
     tx.commit().map_err(classify_sqlite_error)?;
     Ok(())
+}
+
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, DaemonError> {
+    let mut stmt = tx
+        .prepare(&format!("PRAGMA table_info({table});"))
+        .map_err(classify_sqlite_error)?;
+    let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+    while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+        let name: String = row.get(1).map_err(classify_sqlite_error)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn companion_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -401,5 +422,106 @@ mod tests {
 
         assert!(classify_sqlite_error(busy).is_transient_storage());
         assert!(classify_sqlite_error(corrupt).is_fatal_storage());
+    }
+
+    #[test]
+    fn migrates_v1_state_db_to_v2_adding_outbox_attachments_json() {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let db_path = dir.state_db_path();
+        {
+            let precreated = dir
+                .ensure_private_file(&db_path)
+                .expect("precreate private state.db");
+            drop(precreated);
+
+            let conn = Connection::open(&db_path).expect("open raw v1 sqlite connection");
+            conn.execute_batch(
+                "CREATE TABLE outbox_items (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    delivery_id TEXT NOT NULL UNIQUE,
+                    target_thread_key TEXT,
+                    target_json TEXT,
+                    level TEXT NOT NULL,
+                    title TEXT,
+                    body TEXT NOT NULL,
+                    reply_to_message_id TEXT,
+                    approval_id TEXT,
+                    actions_json TEXT NOT NULL,
+                    topic_key TEXT,
+                    workspace TEXT,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'pending',
+                            'held_for_quiet_hours',
+                            'delivered',
+                            'merged',
+                            'local_retained',
+                            'dead_letter'
+                        )
+                    ),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at_ms INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    delivered_at_ms INTEGER,
+                    external_message_id TEXT,
+                    last_error TEXT,
+                    merged_into_delivery_id TEXT,
+                    claim_token TEXT,
+                    lease_until_ms INTEGER
+                );
+                INSERT INTO outbox_items (
+                    delivery_id, target_thread_key, target_json, level, title, body,
+                    reply_to_message_id, approval_id, actions_json, topic_key, workspace,
+                    status, attempt_count, next_attempt_at_ms, created_at_ms, updated_at_ms
+                ) VALUES (
+                    'v1-row-1', NULL, NULL, '\"digest\"', 'Legacy v1', 'Existing body',
+                    NULL, NULL, '[]', NULL, 'ws-legacy',
+                    'local_retained', 0, 1000, 1000, 1000
+                );
+                PRAGMA user_version = 1;",
+            )
+            .expect("seed v1 schema and row");
+        }
+
+        let store = DaemonStore::open(&dir).expect("migrate v1 state.db to v2");
+        assert_eq!(
+            store.schema_version().expect("read schema version"),
+            2,
+            "migrated state.db must be at schema version 2"
+        );
+        let attachments_json: String = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT attachments_json FROM outbox_items WHERE delivery_id = 'v1-row-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(classify_sqlite_error)
+            })
+            .expect("query migrated attachments_json column");
+        assert_eq!(attachments_json, "[]");
+
+        // Verify idempotency when user_version is set back to 1 with attachments_json already present.
+        store
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA user_version = 1;")
+                    .map_err(classify_sqlite_error)
+            })
+            .expect("rewind user_version to 1 for idempotency check");
+        drop(store);
+
+        let reopened = DaemonStore::open(&dir).expect("idempotent v1->v2 migration");
+        assert_eq!(reopened.schema_version().expect("schema version"), 2);
+
+        let outbox =
+            crate::DurableOutbox::new(reopened.clone(), crate::PairingService::new(reopened));
+        let migrated = outbox
+            .get_record("v1-row-1")
+            .expect("decode migrated v1 row via DurableOutbox")
+            .expect("migrated v1 row must exist");
+        assert_eq!(migrated.body, "Existing body");
+        assert!(migrated.attachments.is_empty());
     }
 }

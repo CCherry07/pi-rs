@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6,7 +7,7 @@ use chrono_tz::Tz;
 use pi_plugin::AbortSignal;
 use pi_plugin::channel::{
     ChannelDeliveryError, ChannelPluginDriver, InboundEnvelope, InboundKind, OutboundActionButton,
-    OutboundDelivery, OutboundLevel, ReplyPolicy, ThreadKey,
+    OutboundAttachment, OutboundDelivery, OutboundLevel, ReplyPolicy, ThreadKey,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::pairing::require_non_empty;
 use crate::store::classify_sqlite_error;
+use crate::tools::{MAX_OUTBOUND_ATTACHMENTS, validate_outbound_attachment_path};
 use crate::{AccessProfile, DaemonError, DaemonStore, InboxClaim, PairingService};
 
 /// 48-hour anti-nag retention window for the rolling notification ledger.
@@ -246,6 +248,8 @@ pub struct OutboxRecord {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<OutboundActionButton>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +281,7 @@ impl OutboxRecord {
             reply_to_message_id: self.reply_to_message_id.clone(),
             approval_id: self.approval_id.clone(),
             actions: self.actions.clone(),
+            attachments: self.attachments.clone(),
             topic_key: self.topic_key.clone(),
             workspace: self.workspace.clone(),
         })
@@ -301,6 +306,8 @@ pub struct OutboxEnqueueRequest {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<OutboundActionButton>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +325,7 @@ impl OutboxEnqueueRequest {
             reply_to_message_id: None,
             approval_id: None,
             actions: Vec::new(),
+            attachments: Vec::new(),
             topic_key: None,
             workspace: None,
         }
@@ -356,6 +364,11 @@ impl OutboxEnqueueRequest {
         self
     }
 
+    pub fn with_attachments(mut self, attachments: Vec<OutboundAttachment>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
     pub fn with_topic_key(mut self, topic_key: impl Into<String>) -> Self {
         self.topic_key = Some(topic_key.into());
         self
@@ -379,6 +392,7 @@ impl From<OutboundDelivery> for OutboxEnqueueRequest {
             reply_to_message_id: delivery.reply_to_message_id,
             approval_id: delivery.approval_id,
             actions: delivery.actions,
+            attachments: delivery.attachments,
             topic_key: delivery.topic_key,
             workspace: delivery.workspace,
         }
@@ -441,6 +455,8 @@ pub struct RunOutboxContext {
     access_profile: AccessProfile,
     workspace: Option<String>,
     reply_to_message_id: Option<String>,
+    allowed_attachment_roots: Vec<PathBuf>,
+    agent_dir: Option<PathBuf>,
     now_ms_override: Option<i64>,
     explicit_sends: Arc<AtomicUsize>,
 }
@@ -455,6 +471,8 @@ impl RunOutboxContext {
             access_profile: AccessProfile::owner(),
             workspace: None,
             reply_to_message_id: None,
+            allowed_attachment_roots: Vec::new(),
+            agent_dir: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -469,6 +487,8 @@ impl RunOutboxContext {
             access_profile: AccessProfile::owner(),
             workspace: None,
             reply_to_message_id: None,
+            allowed_attachment_roots: Vec::new(),
+            agent_dir: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -496,6 +516,8 @@ impl RunOutboxContext {
             access_profile: AccessProfile::owner().with_background_wake(is_background_wake),
             workspace: envelope.kind.workspace_hint().map(str::to_owned),
             reply_to_message_id: envelope.external_message_id.clone(),
+            allowed_attachment_roots: Vec::new(),
+            agent_dir: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -553,6 +575,8 @@ impl RunOutboxContext {
                 .with_background_wake(is_background_wake),
             workspace,
             reply_to_message_id,
+            allowed_attachment_roots: Vec::new(),
+            agent_dir: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -593,6 +617,16 @@ impl RunOutboxContext {
         self
     }
 
+    pub fn with_allowed_attachment_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_attachment_roots = roots;
+        self
+    }
+
+    pub fn with_agent_dir(mut self, agent_dir: impl Into<PathBuf>) -> Self {
+        self.agent_dir = Some(agent_dir.into());
+        self
+    }
+
     pub fn with_now_ms(mut self, now_ms: i64) -> Self {
         self.now_ms_override = Some(now_ms);
         self
@@ -629,6 +663,14 @@ impl RunOutboxContext {
 
     pub fn reply_to_message_id(&self) -> Option<&str> {
         self.reply_to_message_id.as_deref()
+    }
+
+    pub fn allowed_attachment_roots(&self) -> &[PathBuf] {
+        &self.allowed_attachment_roots
+    }
+
+    pub fn agent_dir(&self) -> Option<&Path> {
+        self.agent_dir.as_deref()
     }
 
     pub fn record_explicit_send(&self) {
@@ -752,6 +794,12 @@ impl DurableOutbox {
     ) -> Result<OutboxRecord, DaemonError> {
         let req = request.into();
         require_non_empty(&req.body, "outbox.body")?;
+        if req.attachments.len() > MAX_OUTBOUND_ATTACHMENTS {
+            return Err(DaemonError::InvalidInput(format!(
+                "outbox delivery accepts at most {MAX_OUTBOUND_ATTACHMENTS} attachments (got {})",
+                req.attachments.len()
+            )));
+        }
 
         let delivery_id =
             clean_opt_string(req.delivery_id).unwrap_or_else(|| Uuid::now_v7().to_string());
@@ -763,6 +811,7 @@ impl DurableOutbox {
         let level = req.level;
         let body = req.body;
         let actions = req.actions;
+        let attachments = req.attachments;
 
         let explicit_thread = match req.target {
             OutboxTarget::DefaultOwner => None,
@@ -805,6 +854,7 @@ impl DurableOutbox {
                 reply_to_message_id,
                 approval_id,
                 actions,
+                attachments,
                 topic_key,
                 workspace,
                 status,
@@ -1296,6 +1346,12 @@ impl OutboxDispatcher {
                     OutboxStatus::LocalRetained
                 };
 
+                let merged_attachments: Vec<OutboundAttachment> = group
+                    .iter()
+                    .flat_map(|item| item.attachments.iter().cloned())
+                    .take(MAX_OUTBOUND_ATTACHMENTS)
+                    .collect();
+
                 let merged_record = OutboxRecord {
                     delivery_id: merged_id.clone(),
                     target,
@@ -1305,6 +1361,7 @@ impl OutboxDispatcher {
                     reply_to_message_id: None,
                     approval_id: None,
                     actions: Vec::new(),
+                    attachments: merged_attachments,
                     topic_key: None,
                     workspace,
                     status: merged_status,
@@ -1546,7 +1603,7 @@ impl OutboxDispatcher {
 
 const OUTBOX_SELECT_COLUMNS: &str = "
     delivery_id, target_json, level, title, body, reply_to_message_id,
-    approval_id, actions_json, topic_key, workspace, status, attempt_count,
+    approval_id, actions_json, attachments_json, topic_key, workspace, status, attempt_count,
     next_attempt_at_ms, created_at_ms, updated_at_ms, delivered_at_ms,
     external_message_id, last_error, merged_into_delivery_id
 ";
@@ -1618,6 +1675,12 @@ fn enforce_and_populate_run_context(
                     "guest oncall session is restricted to workspace {allowed_workspace:?} (got {requested_ws:?})"
                 )));
             }
+            if !request.attachments.is_empty() {
+                return Err(DaemonError::InvalidInput(
+                    "guest oncall session is not permitted to attach local files to outbox deliveries"
+                        .to_owned(),
+                ));
+            }
             request.workspace = Some(allowed_workspace.clone());
         }
         AccessProfile::Owner { .. } => {
@@ -1628,6 +1691,24 @@ fn enforce_and_populate_run_context(
             }
             if request.workspace.is_none() {
                 request.workspace = run_ctx.workspace().map(str::to_owned);
+            }
+            if !request.attachments.is_empty() {
+                if request.attachments.len() > MAX_OUTBOUND_ATTACHMENTS {
+                    return Err(DaemonError::InvalidInput(format!(
+                        "outbox delivery accepts at most {MAX_OUTBOUND_ATTACHMENTS} attachments (got {})",
+                        request.attachments.len()
+                    )));
+                }
+                let mut validated = Vec::with_capacity(request.attachments.len());
+                for attachment in &request.attachments {
+                    validated.push(validate_outbound_attachment_path(
+                        &attachment.path,
+                        &attachment.name,
+                        run_ctx.allowed_attachment_roots(),
+                        run_ctx.agent_dir(),
+                    )?);
+                }
+                request.attachments = validated;
             }
         }
     }
@@ -1709,18 +1790,23 @@ fn insert_outbox_record_in_tx(
             "failed to serialize OutboundActionButton list: {error}"
         ))
     })?;
+    let attachments_json = serde_json::to_string(&record.attachments).map_err(|error| {
+        DaemonError::FatalStorage(format!(
+            "failed to serialize OutboundAttachment list: {error}"
+        ))
+    })?;
 
     tx.execute(
         "INSERT INTO outbox_items (
             delivery_id, target_thread_key, target_json, level, title, body,
-            reply_to_message_id, approval_id, actions_json, topic_key, workspace,
+            reply_to_message_id, approval_id, actions_json, attachments_json, topic_key, workspace,
             status, attempt_count, next_attempt_at_ms, created_at_ms, updated_at_ms,
             delivered_at_ms, external_message_id, last_error, merged_into_delivery_id
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, ?10, ?11,
-            ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?7, ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21
          )",
         params![
             record.delivery_id,
@@ -1732,6 +1818,7 @@ fn insert_outbox_record_in_tx(
             record.reply_to_message_id,
             record.approval_id,
             actions_json,
+            attachments_json,
             record.topic_key,
             record.workspace,
             record.status.as_sql(),
@@ -1800,17 +1887,18 @@ fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord, DaemonErro
     let reply_to_message_id: Option<String> = row.get(5).map_err(classify_sqlite_error)?;
     let approval_id: Option<String> = row.get(6).map_err(classify_sqlite_error)?;
     let actions_json: String = row.get(7).map_err(classify_sqlite_error)?;
-    let topic_key: Option<String> = row.get(8).map_err(classify_sqlite_error)?;
-    let workspace: Option<String> = row.get(9).map_err(classify_sqlite_error)?;
-    let status_sql: String = row.get(10).map_err(classify_sqlite_error)?;
-    let attempt_count_i64: i64 = row.get(11).map_err(classify_sqlite_error)?;
-    let next_attempt_at_ms: i64 = row.get(12).map_err(classify_sqlite_error)?;
-    let created_at_ms: i64 = row.get(13).map_err(classify_sqlite_error)?;
-    let updated_at_ms: i64 = row.get(14).map_err(classify_sqlite_error)?;
-    let delivered_at_ms: Option<i64> = row.get(15).map_err(classify_sqlite_error)?;
-    let external_message_id: Option<String> = row.get(16).map_err(classify_sqlite_error)?;
-    let last_error: Option<String> = row.get(17).map_err(classify_sqlite_error)?;
-    let merged_into_delivery_id: Option<String> = row.get(18).map_err(classify_sqlite_error)?;
+    let attachments_json: String = row.get(8).map_err(classify_sqlite_error)?;
+    let topic_key: Option<String> = row.get(9).map_err(classify_sqlite_error)?;
+    let workspace: Option<String> = row.get(10).map_err(classify_sqlite_error)?;
+    let status_sql: String = row.get(11).map_err(classify_sqlite_error)?;
+    let attempt_count_i64: i64 = row.get(12).map_err(classify_sqlite_error)?;
+    let next_attempt_at_ms: i64 = row.get(13).map_err(classify_sqlite_error)?;
+    let created_at_ms: i64 = row.get(14).map_err(classify_sqlite_error)?;
+    let updated_at_ms: i64 = row.get(15).map_err(classify_sqlite_error)?;
+    let delivered_at_ms: Option<i64> = row.get(16).map_err(classify_sqlite_error)?;
+    let external_message_id: Option<String> = row.get(17).map_err(classify_sqlite_error)?;
+    let last_error: Option<String> = row.get(18).map_err(classify_sqlite_error)?;
+    let merged_into_delivery_id: Option<String> = row.get(19).map_err(classify_sqlite_error)?;
 
     let target: Option<ThreadKey> = match target_json {
         Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
@@ -1831,6 +1919,12 @@ fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord, DaemonErro
                 "corrupt outbox_items.actions_json for {delivery_id}: {error}"
             ))
         })?;
+    let attachments: Vec<OutboundAttachment> =
+        serde_json::from_str(&attachments_json).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "corrupt outbox_items.attachments_json for {delivery_id}: {error}"
+            ))
+        })?;
     let status = OutboxStatus::from_sql(&status_sql)?;
 
     Ok(OutboxRecord {
@@ -1842,6 +1936,7 @@ fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord, DaemonErro
         reply_to_message_id,
         approval_id,
         actions,
+        attachments,
         topic_key,
         workspace,
         status,
@@ -2857,5 +2952,70 @@ mod tests {
             None,
             "dead-lettered notifications must be evicted from notification_log"
         );
+    }
+
+    #[test]
+    fn outbox_persists_and_roundtrips_outbound_attachments() {
+        use pi_plugin::channel::{OutboundAttachment, OutboundAttachmentKind};
+
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let outbox = DurableOutbox::new(store, pairing.clone());
+
+        let owner_dm = ThreadKey::new("local-webhook", "owner-dm");
+        pairing
+            .bind_owner("local-webhook", "owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let attachments = vec![
+            OutboundAttachment {
+                name: "diagram.png".to_owned(),
+                path: "/tmp/diagram.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                kind: OutboundAttachmentKind::Image,
+            },
+            OutboundAttachment {
+                name: "trace.log".to_owned(),
+                path: "/tmp/trace.log".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                kind: OutboundAttachmentKind::File,
+            },
+        ];
+
+        let delivery = OutboundDelivery::new(
+            "del-attach-1",
+            owner_dm.clone(),
+            OutboundLevel::DirectReply,
+            "See attached diagram and trace.",
+        )
+        .with_reply_to_message_id("msg-origin-1")
+        .with_attachments(attachments.clone());
+
+        let req = OutboxEnqueueRequest::from(delivery.clone());
+        assert_eq!(req.attachments, attachments);
+
+        let enqueued = outbox
+            .enqueue(
+                OutboxEnqueueRequest::to_thread(
+                    owner_dm,
+                    OutboundLevel::DirectReply,
+                    "See attached diagram and trace.",
+                )
+                .with_delivery_id("del-attach-1")
+                .with_reply_to_message_id("msg-origin-1")
+                .with_attachments(attachments.clone()),
+                2_000,
+            )
+            .expect("enqueue with attachments");
+        assert_eq!(enqueued.attachments, attachments);
+
+        let reloaded = outbox
+            .get_record("del-attach-1")
+            .expect("get_record")
+            .expect("record exists");
+        assert_eq!(reloaded.attachments, attachments);
+        assert_eq!(reloaded.to_outbound_delivery(), Some(delivery));
     }
 }
