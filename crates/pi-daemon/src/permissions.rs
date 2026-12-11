@@ -23,13 +23,14 @@ use crate::AccessProfile;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OwnerPermissionMode {
-    /// Manual / conservative baseline: read-only builtins, read-only MCP tools, safe read-only
-    /// shell commands, isolated-worktree file edits & allowlisted build commands, and direct-owner
+    /// Conservative baseline: read-only builtins, read-only MCP tools, safe read-only shell
+    /// commands, isolated-worktree file edits & allowlisted build commands, and direct-owner
     /// schedule actions; other mutating/external calls defer for approval.
     Default,
     /// Auto-approves local file edits (`write`, `edit`, `hashline_edit`, `apply_patch`) outside
     /// sensitive credential paths, while still prompting on non-readonly `bash`, subagents, and
     /// external/mutating tools.
+    #[serde(alias = "acceptEdits", alias = "accept_edits")]
     AcceptEdits,
     /// Recommended daemon default: auto-approves routine local development operations (file edits,
     /// routine local shell, subagents) on direct Owner turns while enforcing `deny`/`ask` rules,
@@ -42,9 +43,15 @@ pub enum OwnerPermissionMode {
     Plan,
     /// Non-interactive fail-closed mode: any action not pre-authorized by rules or read-only
     /// defaults is denied instead of deferring for approval.
+    #[serde(alias = "dontAsk", alias = "dont_ask")]
     DontAsk,
     /// Skips approval prompts on direct Owner turns (`!is_background_wake`) while still enforcing
     /// explicit `deny` rules and background-wake clamps.
+    #[serde(
+        alias = "bypassPermissions",
+        alias = "bypass-permissions",
+        alias = "bypass_permissions"
+    )]
     Bypass,
 }
 
@@ -71,13 +78,15 @@ impl FromStr for OwnerPermissionMode {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim() {
+        match raw.trim().to_ascii_lowercase().as_str() {
             "default" => Ok(Self::Default),
-            "accept-edits" => Ok(Self::AcceptEdits),
+            "accept-edits" | "accept_edits" | "acceptedits" => Ok(Self::AcceptEdits),
             "auto" => Ok(Self::Auto),
             "plan" => Ok(Self::Plan),
-            "dont-ask" => Ok(Self::DontAsk),
-            "bypass" => Ok(Self::Bypass),
+            "dont-ask" | "dont_ask" | "dontask" => Ok(Self::DontAsk),
+            "bypass" | "bypass-permissions" | "bypass_permissions" | "bypasspermissions" => {
+                Ok(Self::Bypass)
+            }
             other => Err(format!(
                 "invalid daemon permission mode `{other}`: expected `default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`"
             )),
@@ -2919,14 +2928,22 @@ mod tests {
             PolicyDecision::Allow
         );
 
-        // Mode parser accepts only the 6 canonical kebab-case mode names.
+        // Mode parser accepts canonical names plus native Claude Code / spelling aliases,
+        // while rejecting retired custom aliases.
         for (raw, expected) in [
             ("default", OwnerPermissionMode::Default),
             ("accept-edits", OwnerPermissionMode::AcceptEdits),
+            ("acceptEdits", OwnerPermissionMode::AcceptEdits),
+            ("accept_edits", OwnerPermissionMode::AcceptEdits),
             ("auto", OwnerPermissionMode::Auto),
             ("plan", OwnerPermissionMode::Plan),
             ("dont-ask", OwnerPermissionMode::DontAsk),
+            ("dontAsk", OwnerPermissionMode::DontAsk),
+            ("dont_ask", OwnerPermissionMode::DontAsk),
             ("bypass", OwnerPermissionMode::Bypass),
+            ("bypassPermissions", OwnerPermissionMode::Bypass),
+            ("bypass-permissions", OwnerPermissionMode::Bypass),
+            ("bypass_permissions", OwnerPermissionMode::Bypass),
         ] {
             assert_eq!(raw.parse::<OwnerPermissionMode>(), Ok(expected));
             assert_eq!(
@@ -2939,19 +2956,17 @@ mod tests {
             "strict",
             "balanced",
             "trust-owner",
+            "trust_owner",
             "trustOwner",
-            "acceptEdits",
-            "dontAsk",
-            "bypassPermissions",
             "unknown",
         ] {
             assert!(
                 rejected.parse::<OwnerPermissionMode>().is_err(),
-                "mode alias `{rejected}` should be rejected"
+                "retired mode alias `{rejected}` should be rejected"
             );
             assert!(
                 serde_json::from_str::<OwnerPermissionMode>(&format!("\"{rejected}\"")).is_err(),
-                "serde mode alias `{rejected}` should be rejected"
+                "retired serde mode alias `{rejected}` should be rejected"
             );
         }
     }
