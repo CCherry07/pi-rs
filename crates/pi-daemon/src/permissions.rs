@@ -26,12 +26,10 @@ pub enum OwnerPermissionMode {
     /// Manual / conservative baseline: read-only builtins, read-only MCP tools, safe read-only
     /// shell commands, isolated-worktree file edits & allowlisted build commands, and direct-owner
     /// schedule actions; other mutating/external calls defer for approval.
-    #[serde(alias = "manual", alias = "strict")]
     Default,
     /// Auto-approves local file edits (`write`, `edit`, `hashline_edit`, `apply_patch`) outside
     /// sensitive credential paths, while still prompting on non-readonly `bash`, subagents, and
     /// external/mutating tools.
-    #[serde(alias = "acceptEdits", alias = "accept_edits")]
     AcceptEdits,
     /// Recommended daemon default: auto-approves routine local development operations (file edits,
     /// routine local shell, subagents) on direct Owner turns while enforcing `deny`/`ask` rules,
@@ -39,23 +37,14 @@ pub enum OwnerPermissionMode {
     /// and prompting on mutating external/MCP tools or `codemode`. Background wakes stay
     /// conservative (`Default` fallback).
     #[default]
-    #[serde(alias = "balanced")]
     Auto,
     /// Strict read-only inspection mode: denies all mutating calls without prompting.
     Plan,
     /// Non-interactive fail-closed mode: any action not pre-authorized by rules or read-only
     /// defaults is denied instead of deferring for approval.
-    #[serde(alias = "dontAsk", alias = "dont_ask")]
     DontAsk,
     /// Skips approval prompts on direct Owner turns (`!is_background_wake`) while still enforcing
     /// explicit `deny` rules and background-wake clamps.
-    #[serde(
-        alias = "bypassPermissions",
-        alias = "bypass_permissions",
-        alias = "trust-owner",
-        alias = "trust_owner",
-        alias = "trustOwner"
-    )]
     Bypass,
 }
 
@@ -82,14 +71,13 @@ impl FromStr for OwnerPermissionMode {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" | "manual" | "strict" => Ok(Self::Default),
-            "accept-edits" | "accept_edits" | "acceptedits" => Ok(Self::AcceptEdits),
-            "auto" | "balanced" => Ok(Self::Auto),
+        match raw.trim() {
+            "default" => Ok(Self::Default),
+            "accept-edits" => Ok(Self::AcceptEdits),
+            "auto" => Ok(Self::Auto),
             "plan" => Ok(Self::Plan),
-            "dont-ask" | "dont_ask" | "dontask" => Ok(Self::DontAsk),
-            "bypass" | "bypass-permissions" | "bypass_permissions" | "bypasspermissions"
-            | "trust-owner" | "trust_owner" | "trustowner" => Ok(Self::Bypass),
+            "dont-ask" => Ok(Self::DontAsk),
+            "bypass" => Ok(Self::Bypass),
             other => Err(format!(
                 "invalid daemon permission mode `{other}`: expected `default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`"
             )),
@@ -2931,56 +2919,41 @@ mod tests {
             PolicyDecision::Allow
         );
 
-        // Mode parser aliases round-trip cleanly.
-        assert_eq!(
-            "default".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Default)
-        );
-        assert_eq!(
-            "strict".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Default)
-        );
-        assert_eq!(
-            "accept-edits".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::AcceptEdits)
-        );
-        assert_eq!(
-            "acceptEdits".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::AcceptEdits)
-        );
-        assert_eq!(
-            "auto".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Auto)
-        );
-        assert_eq!(
-            "balanced".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Auto)
-        );
-        assert_eq!(
-            "plan".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Plan)
-        );
-        assert_eq!(
-            "dont-ask".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::DontAsk)
-        );
-        assert_eq!(
-            "dontAsk".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::DontAsk)
-        );
-        assert_eq!(
-            "bypass".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Bypass)
-        );
-        assert_eq!(
-            "trust-owner".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Bypass)
-        );
-        assert_eq!(
-            "trustOwner".parse::<OwnerPermissionMode>(),
-            Ok(OwnerPermissionMode::Bypass)
-        );
-        assert!("unknown".parse::<OwnerPermissionMode>().is_err());
+        // Mode parser accepts only the 6 canonical kebab-case mode names.
+        for (raw, expected) in [
+            ("default", OwnerPermissionMode::Default),
+            ("accept-edits", OwnerPermissionMode::AcceptEdits),
+            ("auto", OwnerPermissionMode::Auto),
+            ("plan", OwnerPermissionMode::Plan),
+            ("dont-ask", OwnerPermissionMode::DontAsk),
+            ("bypass", OwnerPermissionMode::Bypass),
+        ] {
+            assert_eq!(raw.parse::<OwnerPermissionMode>(), Ok(expected));
+            assert_eq!(
+                serde_json::from_str::<OwnerPermissionMode>(&format!("\"{raw}\"")).unwrap(),
+                expected
+            );
+        }
+        for rejected in [
+            "manual",
+            "strict",
+            "balanced",
+            "trust-owner",
+            "trustOwner",
+            "acceptEdits",
+            "dontAsk",
+            "bypassPermissions",
+            "unknown",
+        ] {
+            assert!(
+                rejected.parse::<OwnerPermissionMode>().is_err(),
+                "mode alias `{rejected}` should be rejected"
+            );
+            assert!(
+                serde_json::from_str::<OwnerPermissionMode>(&format!("\"{rejected}\"")).is_err(),
+                "serde mode alias `{rejected}` should be rejected"
+            );
+        }
     }
 
     #[test]

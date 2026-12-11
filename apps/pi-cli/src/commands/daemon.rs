@@ -1505,7 +1505,7 @@ mod tests {
             "daemon".to_owned(),
             "start".to_owned(),
             "--permission-mode".to_owned(),
-            "trust-owner".to_owned(),
+            "bypass".to_owned(),
         ]);
         assert!(daemon_mode_ext.is_empty());
         let parsed_daemon_mode =
@@ -1517,7 +1517,7 @@ mod tests {
                     ref permission_mode,
                     ..
                 }
-            }) if permission_mode.as_deref() == Some("trust-owner")
+            }) if permission_mode.as_deref() == Some("bypass")
         ));
 
         let parsed_flag_prompt =
@@ -1678,7 +1678,7 @@ mod tests {
         fs::write(
             &channels_path,
             serde_json::to_string_pretty(&json!({
-                "daemon": { "permissionMode": "trust-owner" },
+                "daemon": { "permissionMode": "bypass" },
                 "feishu": {
                     "enabled": true,
                     "appId": "cli_mode_1",

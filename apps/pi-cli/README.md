@@ -1139,14 +1139,14 @@ or escalate `defaultMode`):
   - `auto` *(default)*: auto-allows routine local dev (edits, routine local shell, subagents) on
     direct Owner turns while guarding high-risk commands, mutating external/MCP tools, and
     `codemode`. Background timer/alert wakes stay conservative (`default` fallback).
-  - `default` *(aliases: `manual`, `strict`)*: read-only builtins, read-only MCP tools, safe
+  - `default`: read-only builtins, read-only MCP tools, safe
     read-only shell commands, and isolated-worktree edits/allowlisted builds only; prompts on other
     mutations.
   - `accept-edits`: auto-allows local file edits outside sensitive paths; prompts on non-readonly
     `bash` and external tools.
   - `plan`: strict read-only inspection (denies all mutations without prompting).
   - `dont-ask`: fail-closed non-interactive mode (denies anything not pre-authorized).
-  - `bypass` *(legacy alias: `trust-owner`)*: skips prompts on direct Owner turns while still
+  - `bypass`: skips prompts on direct Owner turns while still
     enforcing explicit `deny` rules and clamping background wakes to `auto`.
 - **Remembering rules from Feishu / CLI:** Safe deferred calls include a **"📌 记住规则"** button
   (or `pi approve <id> --remember`) that atomically appends the narrow rule (such as
