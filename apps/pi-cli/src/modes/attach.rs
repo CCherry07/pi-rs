@@ -353,6 +353,9 @@ impl AttachApp {
                 view.is_running = true;
                 view.streaming_assistant.push_str(&delta);
             }
+            DaemonLiveEvent::ThinkingDelta { .. } => {
+                view.is_running = true;
+            }
             DaemonLiveEvent::MessageAdded { message, .. } => {
                 view.ingest_message(&message);
             }

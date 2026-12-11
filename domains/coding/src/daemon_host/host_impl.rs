@@ -66,16 +66,27 @@ fn forward_session_event(session_id: &str, event: AgentSessionEvent, sink: &Live
         return;
     };
     match *agent_event {
-        AgentEvent::MessageUpdate { update, .. } => {
-            if let StreamEvent::TextDelta { ref delta, .. } = *update
-                && !delta.is_empty()
-            {
+        AgentEvent::MessageUpdate { update, .. } => match update.as_ref() {
+            StreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
                 sink(DaemonLiveEvent::TextDelta {
                     session_id: session_id.to_owned(),
                     delta: delta.clone(),
                 });
             }
-        }
+            StreamEvent::ThinkingStart { .. } => {
+                sink(DaemonLiveEvent::ThinkingDelta {
+                    session_id: session_id.to_owned(),
+                    delta: String::new(),
+                });
+            }
+            StreamEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
+                sink(DaemonLiveEvent::ThinkingDelta {
+                    session_id: session_id.to_owned(),
+                    delta: delta.clone(),
+                });
+            }
+            _ => {}
+        },
         AgentEvent::MessageEnd { message } => {
             sink(DaemonLiveEvent::MessageAdded {
                 session_id: session_id.to_owned(),

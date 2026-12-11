@@ -190,6 +190,10 @@ pub enum DaemonLiveEvent {
         session_id: String,
         delta: String,
     },
+    ThinkingDelta {
+        session_id: String,
+        delta: String,
+    },
     MessageAdded {
         session_id: String,
         message: Box<Message>,
@@ -257,6 +261,10 @@ impl<'de> Deserialize<'de> for DaemonLiveEvent {
                 session_id: String,
                 delta: String,
             },
+            ThinkingDelta {
+                session_id: String,
+                delta: String,
+            },
             ToolStart {
                 session_id: String,
                 tool_call_id: String,
@@ -312,6 +320,9 @@ impl<'de> Deserialize<'de> for DaemonLiveEvent {
         Ok(match other {
             NonMessageEvent::TextDelta { session_id, delta } => {
                 Self::TextDelta { session_id, delta }
+            }
+            NonMessageEvent::ThinkingDelta { session_id, delta } => {
+                Self::ThinkingDelta { session_id, delta }
             }
             NonMessageEvent::ToolStart {
                 session_id,
@@ -381,6 +392,7 @@ impl DaemonLiveEvent {
     pub fn session_id(&self) -> &str {
         match self {
             Self::TextDelta { session_id, .. }
+            | Self::ThinkingDelta { session_id, .. }
             | Self::MessageAdded { session_id, .. }
             | Self::ToolStart { session_id, .. }
             | Self::ToolEnd { session_id, .. }
@@ -3026,6 +3038,134 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_delta_updates_live_progress_stage_and_resets_per_thinking_block() {
+        use pi_plugin::channel::{RunProgressStage, RunProgressView};
+
+        // Wire roundtrip check for ThinkingDelta.
+        let wire_event = DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-think".to_owned(),
+            delta: "TRAE 排队中：第 370 位".to_owned(),
+        };
+        let encoded = serde_json::to_string(&wire_event).unwrap();
+        assert!(encoded.contains("\"event\":\"thinkingDelta\""));
+        let decoded: DaemonLiveEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, wire_event);
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let recorded_updates = Arc::new(Mutex::new(Vec::new()));
+        let channel = Arc::new(SlowTerminalChannelPlugin {
+            delay: Duration::from_millis(2),
+            in_progress_notify: Arc::new(tokio::sync::Notify::new()),
+            updates: Arc::clone(&recorded_updates),
+        });
+        let driver = Arc::new(ChannelPluginDriver::new(vec![channel]).unwrap());
+
+        let options = DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(15),
+            ..DaemonEngineOptions::default()
+        };
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let _ = client.status().await.expect("daemon ready");
+
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-think".to_owned(),
+            claim_id: Some("claim-think".to_owned()),
+            thread: Some(ThreadKey::new("slow-progress", "chat-think")),
+            reply_to_message_id: None,
+        });
+        // First thinking block (simulating queue status update #1).
+        host.emit(DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-think".to_owned(),
+            delta: String::new(),
+        });
+        host.emit(DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-think".to_owned(),
+            delta: "TRAE 排队中：第 370 位".to_owned(),
+        });
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        // Second thinking block (empty delta resets preview so #2 replaces #1 cleanly).
+        host.emit(DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-think".to_owned(),
+            delta: String::new(),
+        });
+        host.emit(DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-think".to_owned(),
+            delta: "TRAE 排队中：第 299 位".to_owned(),
+        });
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        host.emit(DaemonLiveEvent::TextDelta {
+            session_id: "sess-think".to_owned(),
+            delta: "Hi! How can I help?".to_owned(),
+        });
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-think".to_owned(),
+            claim_id: Some("claim-think".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let done = recorded_updates.lock().unwrap().iter().any(|(t, v, _)| {
+                t.run_id == "claim-think" && v.stage == RunProgressStage::Completed
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Completed"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let updates: Vec<RunProgressView> = recorded_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, _)| t.run_id == "claim-think")
+            .map(|(_, v, _)| v.clone())
+            .collect();
+        let thinking_headlines: Vec<String> = updates
+            .iter()
+            .filter(|v| v.stage == RunProgressStage::Thinking)
+            .filter_map(|v| v.headline.clone())
+            .collect();
+        assert!(
+            thinking_headlines.iter().any(|h| h.contains("第 370 位")),
+            "expected first thinking block headline, got: {thinking_headlines:?}"
+        );
+        assert!(
+            thinking_headlines
+                .iter()
+                .any(|h| h.contains("第 299 位") && !h.contains("第 370 位")),
+            "expected second thinking block to replace first cleanly, got: {thinking_headlines:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|v| v.stage == RunProgressStage::StreamingResponse),
+            "expected transition to StreamingResponse on TextDelta"
+        );
 
         client.stop().await.unwrap();
         running.stop_and_join().await.unwrap();

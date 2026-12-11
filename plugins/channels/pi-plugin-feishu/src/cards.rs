@@ -354,7 +354,12 @@ pub(crate) fn build_streaming_progress_card_json(
 ) -> Value {
     let terminal = is_terminal_progress_stage(view.stage);
     let effective_streaming = streaming_mode && !terminal;
-    let (template, header_title) = progress_stage_header(view.stage);
+    let (template, stage_header_title) = progress_stage_header(view.stage);
+    let header_title = if effective_streaming {
+        "🤖 Pi 处理中…"
+    } else {
+        stage_header_title
+    };
 
     let mut config = Map::new();
     config.insert("wide_screen_mode".to_owned(), json!(true));

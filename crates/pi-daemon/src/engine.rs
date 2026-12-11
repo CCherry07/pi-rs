@@ -1163,6 +1163,8 @@ fn resolve_approval_silently(
 
 const MAX_ASSISTANT_PREVIEW_CHARS: usize = 16_000;
 const MAX_RECENT_TOOL_CARDS: usize = 6;
+const MAX_THINKING_PREVIEW_CHARS: usize = 400;
+const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_PROGRESS_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_PROGRESS_CALL_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -1184,8 +1186,10 @@ struct TrackedToolCard {
 struct TrackedRunProgress {
     target: LiveProgressTarget,
     started_at: Instant,
+    last_flushed_at: Instant,
     stage: RunProgressStage,
     headline: Option<String>,
+    thinking_preview: String,
     assistant_preview: String,
     recent_tools: VecDeque<TrackedToolCard>,
     latest_stream_event: Option<StreamEvent>,
@@ -1203,15 +1207,18 @@ impl TrackedRunProgress {
         run_id: String,
         external_message_id: Option<String>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             target: LiveProgressTarget {
                 thread,
                 external_message_id,
                 run_id,
             },
-            started_at: Instant::now(),
+            started_at: now,
+            last_flushed_at: now,
             stage: RunProgressStage::Starting,
             headline: Some("Starting...".to_owned()),
+            thinking_preview: String::new(),
             assistant_preview: String::new(),
             recent_tools: VecDeque::new(),
             latest_stream_event: None,
@@ -1220,6 +1227,22 @@ impl TrackedRunProgress {
             interrupted: false,
             last_assistant_error: None,
             dirty: true,
+        }
+    }
+
+    fn append_thinking(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.thinking_preview.push_str(text);
+        if self.thinking_preview.len() > MAX_THINKING_PREVIEW_CHARS {
+            let char_count = self.thinking_preview.chars().count();
+            if char_count > MAX_THINKING_PREVIEW_CHARS {
+                let skip = char_count - MAX_THINKING_PREVIEW_CHARS;
+                if let Some((byte_idx, _)) = self.thinking_preview.char_indices().nth(skip) {
+                    self.thinking_preview = self.thinking_preview[byte_idx..].to_owned();
+                }
+            }
         }
     }
 
@@ -1344,6 +1367,7 @@ async fn handle_live_progress_event(
             let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
                 return;
             };
+            run.thinking_preview.clear();
             run.append_preview(&delta);
             run.stage = RunProgressStage::StreamingResponse;
             run.headline = Some("Streaming response...".to_owned());
@@ -1351,6 +1375,35 @@ async fn handle_live_progress_event(
                 content_index: 0,
                 delta,
             });
+            run.dirty = true;
+        }
+        DaemonLiveEvent::ThinkingDelta { session_id, delta } => {
+            let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
+                return;
+            };
+            if run.stage == RunProgressStage::AwaitingApproval {
+                return;
+            }
+            if delta.is_empty() {
+                run.thinking_preview.clear();
+                run.stage = RunProgressStage::Thinking;
+                if run.headline.is_none() || run.headline.as_deref() == Some("Starting...") {
+                    run.headline = Some("Thinking...".to_owned());
+                }
+            } else {
+                run.append_thinking(&delta);
+                run.stage = RunProgressStage::Thinking;
+                let snippet = compact_tail_snippet(&run.thinking_preview, 180);
+                run.headline = Some(if snippet.is_empty() {
+                    "Thinking...".to_owned()
+                } else {
+                    snippet
+                });
+                run.latest_stream_event = Some(StreamEvent::ThinkingDelta {
+                    content_index: 0,
+                    delta,
+                });
+            }
             run.dirty = true;
         }
         DaemonLiveEvent::MessageAdded {
@@ -1548,7 +1601,14 @@ async fn flush_dirty_runs(
         if bridge_stop_signal.is_aborted() {
             break;
         }
-        if run.dirty {
+        let heartbeat_due = !matches!(
+            run.stage,
+            RunProgressStage::AwaitingApproval
+                | RunProgressStage::Completed
+                | RunProgressStage::Failed
+                | RunProgressStage::Interrupted
+        ) && run.last_flushed_at.elapsed() >= PROGRESS_HEARTBEAT_INTERVAL;
+        if run.dirty || heartbeat_due {
             flush_non_terminal_progress(state, run, bridge_stop_signal.child()).await;
         }
     }
@@ -1560,6 +1620,7 @@ async fn flush_non_terminal_progress(
     signal: AbortSignal,
 ) {
     run.dirty = false;
+    run.last_flushed_at = Instant::now();
     let supports_live_progress = state
         .channel_driver
         .capabilities(&run.target.thread.channel_id)
@@ -1623,6 +1684,24 @@ fn compact_snippet(raw: &str, max_chars: usize) -> String {
     } else {
         let truncated: String = trimmed.chars().take(max_chars).collect();
         format!("{truncated}…")
+    }
+}
+
+fn compact_tail_snippet(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        normalized
+    } else {
+        let skip = count - max_chars;
+        if let Some((byte_idx, _)) = normalized.char_indices().nth(skip) {
+            format!("…{}", &normalized[byte_idx..])
+        } else {
+            normalized
+        }
     }
 }
 
