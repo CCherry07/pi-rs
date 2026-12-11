@@ -33,6 +33,7 @@ members = [
     "crates/pi-acp",
     "crates/pi-daemon",
     "plugins/channels/pi-plugin-feishu",
+    "plugins/features/pi-plugin-budget",
     "plugins/features/pi-plugin-mcp",
     "plugins/features/pi-plugin-mcp-session",
     "plugins/features/pi-plugin-tool-images",
@@ -134,6 +135,7 @@ pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-daemon = { path = "crates/pi-daemon" }
 pi-plugin-feishu = { path = "plugins/channels/pi-plugin-feishu" }
+pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
 pi-plugin-mcp-session = { path = "plugins/features/pi-plugin-mcp-session" }
 pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
