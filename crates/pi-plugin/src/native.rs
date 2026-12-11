@@ -82,9 +82,11 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 45;
 pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 2;
 /// Daemon touchpoint channel plugin ABI version.
 ///
+/// ABI 3 adds [`crate::channel::ApprovalAction::ApproveForSession`] for session-scoped tool
+/// approvals.
 /// ABI 2 adds channel-neutral outbound attachments (`OutboundAttachment`, `OutboundAttachmentKind`,
 /// and `OutboundDelivery::attachments`).
-pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 2;
+pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 3;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 /// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
 pub const RATATUI_BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_RATATUI_FINGERPRINT");

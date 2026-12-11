@@ -513,6 +513,7 @@ impl FeishuInboundRouter {
 
                 let decision = match decision_str.to_ascii_lowercase().as_str() {
                     "approve" => ApprovalAction::Approve,
+                    "approve_session" | "approve_for_session" => ApprovalAction::ApproveForSession,
                     "reject" => {
                         let reason = action_value
                             .get("reason")
@@ -586,6 +587,9 @@ impl FeishuInboundRouter {
                     Ok(_) => {
                         let toast_msg = match &decision {
                             ApprovalAction::Approve => "已批准执行",
+                            ApprovalAction::ApproveForSession => {
+                                "已批准（本会话内同类工具免重复审批）"
+                            }
                             ApprovalAction::Reject { .. } => "已拒绝执行",
                             ApprovalAction::Revise { .. } => "已提交修改意见",
                         };

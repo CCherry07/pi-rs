@@ -23,17 +23,24 @@ use crate::permissions::canonical_args_hash_str;
 use crate::store::classify_sqlite_error;
 use crate::{
     AccessProfile, DaemonError, DaemonStore, DurableOutbox, OutboxEnqueueRequest, OutboxRecord,
-    OutboxTarget, PolicyDecision, RunOutboxContext, UnattendedPolicy, canonical_json_string,
+    OutboxTarget, OwnerPermissionMode, PolicyDecision, RunOutboxContext, UnattendedPolicy,
+    canonical_json_string,
 };
 
 /// Canonical plugin identifier for [`ApprovalGatePlugin`].
 pub const APPROVAL_GATE_PLUGIN_ID: &str = "pi-daemon-approval-gate";
+
+/// Wildcard `canonical_args_hash` sentinel representing a reusable session-scoped tool grant.
+pub const SESSION_TOOL_WILDCARD_HASH: &str = "*";
 
 /// Default lifetime for an unresolved [`PendingApproval`] (7 days).
 pub const DEFAULT_PENDING_APPROVAL_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// Default short lifetime for a minted one-time [`ApprovalGrant`] (15 minutes).
 pub const DEFAULT_APPROVAL_GRANT_TTL_MS: i64 = 15 * 60 * 1_000;
+
+/// Default lifetime for a reusable session-scoped tool [`ApprovalGrant`] (8 hours).
+pub const DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS: i64 = 8 * 60 * 60 * 1_000;
 
 /// Lifecycle state of a persisted [`PendingApproval`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -447,45 +454,8 @@ impl ApprovalService {
                 });
             }
 
-            let (new_status, resolution_note, minted_grant) = match action {
-                ApprovalAction::Approve => {
-                    let grant = ApprovalGrant {
-                        grant_id: Uuid::now_v7().to_string(),
-                        approval_id: existing.approval_id.clone(),
-                        session_id: existing.session_id.clone(),
-                        tool_name: existing.tool_name.clone(),
-                        canonical_args_hash: existing.canonical_args_hash.clone(),
-                        created_at_ms: now_ms,
-                        expires_at_ms: now_ms.saturating_add(self.grant_ttl_ms),
-                        consumed_at_ms: None,
-                    };
-                    tx.execute(
-                        "INSERT INTO approval_grants (
-                            grant_id, approval_id, session_id, tool_name,
-                            canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-                        params![
-                            grant.grant_id,
-                            grant.approval_id,
-                            grant.session_id,
-                            grant.tool_name,
-                            grant.canonical_args_hash,
-                            grant.created_at_ms,
-                            grant.expires_at_ms,
-                        ],
-                    )
-                    .map_err(classify_sqlite_error)?;
-                    (ApprovalStatus::Approved, None, Some(grant))
-                }
-                ApprovalAction::Reject { reason } => {
-                    (ApprovalStatus::Rejected, clean_opt_string(reason), None)
-                }
-                ApprovalAction::Revise { instruction } => (
-                    ApprovalStatus::Revised,
-                    Some(instruction.trim().to_owned()),
-                    None,
-                ),
-            };
+            let (new_status, resolution_note, minted_grant) =
+                resolve_action_in_tx(tx, &existing, &action, now_ms, self.grant_ttl_ms)?;
 
             tx.execute(
                 "UPDATE pending_approvals
@@ -592,45 +562,8 @@ impl ApprovalService {
                 });
             }
 
-            let (new_status, resolution_note, minted_grant) = match action.clone() {
-                ApprovalAction::Approve => {
-                    let grant = ApprovalGrant {
-                        grant_id: Uuid::now_v7().to_string(),
-                        approval_id: existing.approval_id.clone(),
-                        session_id: existing.session_id.clone(),
-                        tool_name: existing.tool_name.clone(),
-                        canonical_args_hash: existing.canonical_args_hash.clone(),
-                        created_at_ms: now_ms,
-                        expires_at_ms: now_ms.saturating_add(self.grant_ttl_ms),
-                        consumed_at_ms: None,
-                    };
-                    tx.execute(
-                        "INSERT INTO approval_grants (
-                            grant_id, approval_id, session_id, tool_name,
-                            canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-                        params![
-                            grant.grant_id,
-                            grant.approval_id,
-                            grant.session_id,
-                            grant.tool_name,
-                            grant.canonical_args_hash,
-                            grant.created_at_ms,
-                            grant.expires_at_ms,
-                        ],
-                    )
-                    .map_err(classify_sqlite_error)?;
-                    (ApprovalStatus::Approved, None, Some(grant))
-                }
-                ApprovalAction::Reject { reason } => {
-                    (ApprovalStatus::Rejected, clean_opt_string(reason), None)
-                }
-                ApprovalAction::Revise { instruction } => (
-                    ApprovalStatus::Revised,
-                    Some(instruction.trim().to_owned()),
-                    None,
-                ),
-            };
+            let (new_status, resolution_note, minted_grant) =
+                resolve_action_in_tx(tx, &existing, &action, now_ms, self.grant_ttl_ms)?;
 
             tx.execute(
                 "UPDATE pending_approvals
@@ -793,6 +726,23 @@ impl ApprovalService {
             return Ok(0);
         }
         self.store.with_conn(|conn| {
+            let session_wide: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM approval_grants
+                     WHERE session_id = ?1
+                       AND tool_name = ?2
+                       AND canonical_args_hash = ?3
+                       AND consumed_at_ms IS NULL
+                       AND expires_at_ms > ?4",
+                    params![session_id, tool_name, SESSION_TOOL_WILDCARD_HASH, now_ms],
+                    |row| row.get(0),
+                )
+                .map_err(classify_sqlite_error)?;
+            if session_wide > 0 {
+                return Ok(usize::MAX);
+            }
+
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*)
@@ -825,6 +775,30 @@ impl ApprovalService {
         }
 
         self.store.with_immediate_tx(|tx| {
+            // 1. Check for a reusable session-scoped tool grant (`canonical_args_hash == "*"`)
+            //    first; never consume it so subsequent calls in the same session remain allowed.
+            let session_grant: Option<ApprovalGrant> = tx
+                .query_row(
+                    "SELECT grant_id, approval_id, session_id, tool_name,
+                            canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
+                     FROM approval_grants
+                     WHERE session_id = ?1
+                       AND tool_name = ?2
+                       AND canonical_args_hash = ?3
+                       AND consumed_at_ms IS NULL
+                       AND expires_at_ms > ?4
+                     ORDER BY seq ASC
+                     LIMIT 1",
+                    params![session_id, tool_name, SESSION_TOOL_WILDCARD_HASH, now_ms],
+                    decode_approval_grant_row,
+                )
+                .optional()
+                .map_err(classify_sqlite_error)?;
+            if let Some(grant) = session_grant {
+                return Ok(Some(grant));
+            }
+
+            // 2. Fall back to a one-time exact-args grant and consume it atomically.
             let candidate: Option<(i64, ApprovalGrant)> = tx
                 .query_row(
                     "SELECT seq, grant_id, approval_id, session_id, tool_name,
@@ -983,22 +957,29 @@ impl ApprovalService {
             pending.approval_id,
             pending.approval_id,
         );
-        let actions = vec![
-            OutboundActionButton {
-                id: format!("approve:{}", pending.approval_id),
-                label: "Approve".to_owned(),
-                style: OutboundButtonStyle::Primary,
+        let mut actions = vec![OutboundActionButton {
+            id: format!("approve:{}", pending.approval_id),
+            label: "Approve".to_owned(),
+            style: OutboundButtonStyle::Primary,
+            approval_id: Some(pending.approval_id.clone()),
+            action: Some(ApprovalAction::Approve),
+        }];
+        if pending.tool_name != "bash" {
+            actions.push(OutboundActionButton {
+                id: format!("approve-session:{}", pending.approval_id),
+                label: "Allow Tool (Session)".to_owned(),
+                style: OutboundButtonStyle::Secondary,
                 approval_id: Some(pending.approval_id.clone()),
-                action: Some(ApprovalAction::Approve),
-            },
-            OutboundActionButton {
-                id: format!("reject:{}", pending.approval_id),
-                label: "Reject".to_owned(),
-                style: OutboundButtonStyle::Danger,
-                approval_id: Some(pending.approval_id.clone()),
-                action: Some(ApprovalAction::Reject { reason: None }),
-            },
-        ];
+                action: Some(ApprovalAction::ApproveForSession),
+            });
+        }
+        actions.push(OutboundActionButton {
+            id: format!("reject:{}", pending.approval_id),
+            label: "Reject".to_owned(),
+            style: OutboundButtonStyle::Danger,
+            approval_id: Some(pending.approval_id.clone()),
+            action: Some(ApprovalAction::Reject { reason: None }),
+        });
 
         let mut request =
             OutboxEnqueueRequest::new(effective_target, OutboundLevel::ApprovalRequest, body)
@@ -1048,10 +1029,25 @@ pub(crate) struct DeferApprovalParams<'a> {
 /// Builds a concise user follow-up message for resuming a session after [`ApprovalService::resolve_approval`].
 pub fn resume_prompt_for_approval_resolution(resolution: &ApprovalResolution) -> String {
     match resolution.approval.status {
-        ApprovalStatus::Approved => format!(
-            "Approval {} for `{}` has been granted (one-time ticket). Re-issue the exact approved tool call now if still needed and continue.",
-            resolution.approval.approval_id, resolution.approval.tool_name
-        ),
+        ApprovalStatus::Approved => {
+            if resolution
+                .grant
+                .as_ref()
+                .is_some_and(|g| g.canonical_args_hash == SESSION_TOOL_WILDCARD_HASH)
+            {
+                format!(
+                    "Approval {} for `{}` has been granted for this session (subsequent `{}` calls in this session are pre-authorized). Continue now.",
+                    resolution.approval.approval_id,
+                    resolution.approval.tool_name,
+                    resolution.approval.tool_name,
+                )
+            } else {
+                format!(
+                    "Approval {} for `{}` has been granted (one-time ticket). Re-issue the exact approved tool call now if still needed and continue.",
+                    resolution.approval.approval_id, resolution.approval.tool_name
+                )
+            }
+        }
         ApprovalStatus::Rejected => match resolution.approval.resolution_note.as_deref() {
             Some(reason) => format!(
                 "Approval {} for `{}` was rejected: {reason}",
@@ -1157,6 +1153,7 @@ type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub struct ApprovalGatePlugin {
     service: ApprovalService,
     policy: UnattendedPolicy,
+    shared_permission_mode: Option<Arc<RwLock<OwnerPermissionMode>>>,
     access_profile: Arc<RwLock<AccessProfile>>,
     has_shared_access_profile: bool,
     default_run_context: Option<RunOutboxContext>,
@@ -1174,6 +1171,7 @@ impl Clone for ApprovalGatePlugin {
         Self {
             service: self.service.clone(),
             policy: self.policy.clone(),
+            shared_permission_mode: self.shared_permission_mode.clone(),
             access_profile: Arc::clone(&self.access_profile),
             has_shared_access_profile: self.has_shared_access_profile,
             default_run_context: self.default_run_context.clone(),
@@ -1206,6 +1204,7 @@ impl ApprovalGatePlugin {
         Self {
             service,
             policy: UnattendedPolicy::new(),
+            shared_permission_mode: None,
             access_profile: Arc::new(RwLock::new(AccessProfile::owner())),
             has_shared_access_profile: false,
             default_run_context: None,
@@ -1233,6 +1232,13 @@ impl ApprovalGatePlugin {
 
     pub fn with_policy(mut self, policy: UnattendedPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Attaches a live shared [`OwnerPermissionMode`] handle so `pi daemon reload` can switch
+    /// permission tiers without recreating already-loaded sessions.
+    pub fn with_shared_permission_mode(mut self, mode: Arc<RwLock<OwnerPermissionMode>>) -> Self {
+        self.shared_permission_mode = Some(mode);
         self
     }
 
@@ -1388,17 +1394,22 @@ impl ApprovalGatePlugin {
     }
 
     fn effective_policy(&self, context: &AgentPluginContext) -> UnattendedPolicy {
+        let mut policy = self.policy.clone();
+        if let Some(ref shared_mode) = self.shared_permission_mode {
+            let mode = *shared_mode
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            policy = policy.with_permission_mode(mode);
+        }
         let Ok(infos) = context.session.tool_infos() else {
-            return self.policy.clone();
+            return policy;
         };
         let discovered_readonly_mcp = infos.into_iter().filter_map(|info| {
             (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
                 && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
                 .then_some(info.spec.name)
         });
-        self.policy
-            .clone()
-            .with_readonly_tools(discovered_readonly_mcp)
+        policy.with_readonly_tools(discovered_readonly_mcp)
     }
 
     fn resolve_now_ms(&self, run_ctx: Option<&RunOutboxContext>) -> i64 {
@@ -1738,6 +1749,89 @@ impl Plugin for ApprovalGatePlugin {
             .remove(context.run_id());
         Ok(())
     }
+}
+
+fn resolve_action_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    existing: &PendingApproval,
+    action: &ApprovalAction,
+    now_ms: i64,
+    grant_ttl_ms: i64,
+) -> Result<(ApprovalStatus, Option<String>, Option<ApprovalGrant>), DaemonError> {
+    match action {
+        ApprovalAction::Approve => {
+            let grant = ApprovalGrant {
+                grant_id: Uuid::now_v7().to_string(),
+                approval_id: existing.approval_id.clone(),
+                session_id: existing.session_id.clone(),
+                tool_name: existing.tool_name.clone(),
+                canonical_args_hash: existing.canonical_args_hash.clone(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(grant_ttl_ms),
+                consumed_at_ms: None,
+            };
+            insert_approval_grant_in_tx(tx, &grant)?;
+            Ok((ApprovalStatus::Approved, None, Some(grant)))
+        }
+        ApprovalAction::ApproveForSession => {
+            if existing.tool_name == "bash" {
+                return Err(DaemonError::InvalidInput(
+                    "session-wide tool approval is not permitted for `bash`; approve individual shell commands instead"
+                        .to_owned(),
+                ));
+            }
+            let session_ttl_ms = grant_ttl_ms.max(DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS);
+            let grant = ApprovalGrant {
+                grant_id: Uuid::now_v7().to_string(),
+                approval_id: existing.approval_id.clone(),
+                session_id: existing.session_id.clone(),
+                tool_name: existing.tool_name.clone(),
+                canonical_args_hash: SESSION_TOOL_WILDCARD_HASH.to_owned(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(session_ttl_ms),
+                consumed_at_ms: None,
+            };
+            insert_approval_grant_in_tx(tx, &grant)?;
+            Ok((
+                ApprovalStatus::Approved,
+                Some("session-wide tool grant".to_owned()),
+                Some(grant),
+            ))
+        }
+        ApprovalAction::Reject { reason } => Ok((
+            ApprovalStatus::Rejected,
+            clean_opt_string(reason.clone()),
+            None,
+        )),
+        ApprovalAction::Revise { instruction } => Ok((
+            ApprovalStatus::Revised,
+            Some(instruction.trim().to_owned()),
+            None,
+        )),
+    }
+}
+
+fn insert_approval_grant_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    grant: &ApprovalGrant,
+) -> Result<(), DaemonError> {
+    tx.execute(
+        "INSERT INTO approval_grants (
+            grant_id, approval_id, session_id, tool_name,
+            canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+        params![
+            grant.grant_id,
+            grant.approval_id,
+            grant.session_id,
+            grant.tool_name,
+            grant.canonical_args_hash,
+            grant.created_at_ms,
+            grant.expires_at_ms,
+        ],
+    )
+    .map_err(classify_sqlite_error)?;
+    Ok(())
 }
 
 fn clean_opt_string(input: Option<String>) -> Option<String> {
@@ -3352,6 +3446,197 @@ mod tests {
             "with_run_context must not detach a previously bound with_shared_access_profile handle"
         );
         manager_3.shutdown().await.expect("shutdown manager_3");
+    }
+
+    #[tokio::test]
+    async fn session_wide_tool_approval_reuses_grant_across_args_blocks_bash_and_hot_switches_mode()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let agent_dir = temp.path().join("agent");
+        let dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm_session_grant");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 100)
+            .expect("bind owner");
+        let outbox = DurableOutbox::new(store.clone(), pairing);
+        let approvals = ApprovalService::new(store, outbox.clone());
+
+        // 1. Deferring a non-bash tool (`write`) emits 3 buttons including `ApproveForSession`.
+        let (pending_write, _) = approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-a",
+                run_id: "run-1",
+                tool_call_id: "tc-w1",
+                tool_name: "write",
+                canonical_args_json: r#"{"path":"a.txt"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(r#"{"path":"a.txt"}"#),
+                summary: "Write a.txt".to_owned(),
+                run_ctx: None,
+                fallback_target: &OutboxTarget::Thread {
+                    thread: owner_dm.clone(),
+                },
+                fallback_workspace: None,
+                now_ms: 1_000,
+            })
+            .expect("defer write");
+
+        let outbox_records = outbox.list_records().expect("list outbox");
+        assert_eq!(outbox_records.len(), 1);
+        assert_eq!(outbox_records[0].actions.len(), 3);
+        assert_eq!(
+            outbox_records[0].actions[0].action,
+            Some(ApprovalAction::Approve)
+        );
+        assert_eq!(
+            outbox_records[0].actions[1].action,
+            Some(ApprovalAction::ApproveForSession)
+        );
+        assert!(matches!(
+            outbox_records[0].actions[2].action,
+            Some(ApprovalAction::Reject { .. })
+        ));
+
+        // 2. Resolving with `ApproveForSession` mints a wildcard `*` grant reusable across
+        //    different arguments and batch siblings in `sess-a`, never crossing sessions or tools.
+        let resolution = approvals
+            .resolve_approval(
+                &pending_write.approval_id,
+                ApprovalAction::ApproveForSession,
+                "ou_owner",
+                1_500,
+            )
+            .expect("resolve ApproveForSession");
+        let grant = resolution.grant.as_ref().expect("minted wildcard grant");
+        assert_eq!(grant.canonical_args_hash, SESSION_TOOL_WILDCARD_HASH);
+        assert!(
+            resume_prompt_for_approval_resolution(&resolution).contains("granted for this session")
+        );
+
+        let hash_b = canonical_args_hash_str(r#"{"path":"b.txt"}"#);
+        let hash_c = canonical_args_hash_str(r#"{"path":"c.txt"}"#);
+        assert_eq!(
+            approvals
+                .count_available_grants("sess-a", "write", &hash_b, 2_000)
+                .unwrap(),
+            usize::MAX
+        );
+        // Reusable across multiple calls without consuming the grant.
+        assert!(
+            approvals
+                .consume_matching_grant("sess-a", "write", &hash_b, 2_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            approvals
+                .consume_matching_grant("sess-a", "write", &hash_c, 2_500)
+                .unwrap()
+                .is_some()
+        );
+        // Does NOT authorize another session or another tool.
+        assert!(
+            approvals
+                .consume_matching_grant("sess-b", "write", &hash_b, 2_500)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            approvals
+                .consume_matching_grant("sess-a", "edit", &hash_b, 2_500)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. `bash` must NOT offer `ApproveForSession` and MUST reject it if submitted directly.
+        let (pending_bash, _) = approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-a",
+                run_id: "run-2",
+                tool_call_id: "tc-b1",
+                tool_name: "bash",
+                canonical_args_json: r#"{"command":"rm -rf /tmp/x"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(r#"{"command":"rm -rf /tmp/x"}"#),
+                summary: "Run bash".to_owned(),
+                run_ctx: None,
+                fallback_target: &OutboxTarget::Thread { thread: owner_dm },
+                fallback_workspace: None,
+                now_ms: 3_000,
+            })
+            .expect("defer bash");
+        let records = outbox.list_records().expect("list outbox after bash");
+        assert_eq!(
+            records[1].actions.len(),
+            2,
+            "bash must only expose Approve/Reject"
+        );
+        let err = approvals
+            .resolve_approval(
+                &pending_bash.approval_id,
+                ApprovalAction::ApproveForSession,
+                "ou_owner",
+                3_100,
+            )
+            .expect_err("bash must reject ApproveForSession");
+        assert!(err.to_string().contains("not permitted for `bash`"));
+
+        // 4. `with_shared_permission_mode` hot-switches without recreating the plugin.
+        let shared_mode = Arc::new(RwLock::new(OwnerPermissionMode::Strict));
+        let executed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let skill_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "skill_view",
+            mode: ToolExecutionMode::Parallel,
+            executions: Arc::clone(&executed),
+            output: "skill content",
+        });
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![make_tool_call(
+                    "tc-skill-1",
+                    "skill_view",
+                    json!({ "name": "research" }),
+                )]),
+                ScriptedTurn::Text("Done.".to_owned()),
+            ],
+        ));
+        let gate = ApprovalGatePlugin::new(approvals.clone())
+            .with_shared_permission_mode(Arc::clone(&shared_mode));
+        let manager = MultiSessionManager::new(TestSessionFactory {
+            gate,
+            tools: vec![skill_tool],
+            provider,
+            env: Arc::new(RwLock::new(Environment::empty())),
+        });
+        let session = manager
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("hot-mode.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create hot-mode session");
+        // Flip from Strict -> Balanced BEFORE prompt without recreating session/plugin!
+        *shared_mode.write().unwrap() = OwnerPermissionMode::Balanced;
+        session
+            .current()
+            .prompt("View skill")
+            .await
+            .expect("prompt in balanced mode");
+        let ran: Vec<String> = executed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(
+            ran,
+            vec!["skill_view".to_owned()],
+            "hot-switched Balanced mode must allow skill_view immediately"
+        );
+        manager.shutdown().await.expect("shutdown manager");
     }
 
     impl PolicyDecision {

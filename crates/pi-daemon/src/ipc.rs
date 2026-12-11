@@ -89,6 +89,8 @@ pub struct DaemonStatusReport {
     pub outbox: OutboxStatusCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_owner_route: Option<ThreadKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<crate::OwnerPermissionMode>,
 }
 
 /// Generation swap summary returned by [`IpcRequest::Reload`].
@@ -461,6 +463,8 @@ pub enum IpcRequest {
         approval_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor_id: Option<String>,
+        #[serde(default)]
+        session_wide: bool,
     },
     Reject {
         approval_id: String,
@@ -868,10 +872,28 @@ impl DaemonIpcClient {
         approval_id: impl Into<String>,
         actor_id: Option<String>,
     ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        self.approve_with_scope(approval_id, actor_id, false).await
+    }
+
+    pub async fn approve_for_session(
+        &self,
+        approval_id: impl Into<String>,
+        actor_id: Option<String>,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        self.approve_with_scope(approval_id, actor_id, true).await
+    }
+
+    pub async fn approve_with_scope(
+        &self,
+        approval_id: impl Into<String>,
+        actor_id: Option<String>,
+        session_wide: bool,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
         match self
             .request(&IpcRequest::Approve {
                 approval_id: approval_id.into(),
                 actor_id,
+                session_wide,
             })
             .await?
         {

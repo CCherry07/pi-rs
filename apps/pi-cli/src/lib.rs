@@ -88,8 +88,13 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Daemon { command }) = &cli.command {
         return commands::daemon::run_daemon(&cli, command).await;
     }
-    if let Some(CliCommand::Approve { approval_id, json }) = &cli.command {
-        return commands::daemon::run_approve(&cli, approval_id, *json).await;
+    if let Some(CliCommand::Approve {
+        approval_id,
+        session,
+        json,
+    }) = &cli.command
+    {
+        return commands::daemon::run_approve(&cli, approval_id, *session, *json).await;
     }
     if let Some(CliCommand::Reject {
         approval_id,

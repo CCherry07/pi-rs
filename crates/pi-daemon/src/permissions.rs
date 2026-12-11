@@ -1,10 +1,64 @@
 use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::AccessProfile;
+
+/// Configurable permission tier for verified Owner sessions in unattended daemon mode.
+///
+/// Never relaxes [`AccessProfile::GuestOncall`] isolation, and [`OwnerPermissionMode::TrustOwner`]
+/// still enforces strict unattended safety rules during background wakes (`is_background_wake`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OwnerPermissionMode {
+    /// Strictest fail-closed gate: original core read-only builtins only.
+    Strict,
+    /// Recommended default: adds read-only first-party tools (`skill_view`, `skills_list`,
+    /// `wait_agent`, `list_agents`, `interrupt_agent`) while still gating shell mutations,
+    /// subagent spawning, and out-of-worktree file edits.
+    #[default]
+    Balanced,
+    /// Trust verified Owner interactive messages (`!is_background_wake`): execute without
+    /// approval prompts while keeping `GuestOncall` and background wakes (`is_background_wake`)
+    /// strictly gated.
+    #[serde(alias = "trust_owner", alias = "trustOwner")]
+    TrustOwner,
+}
+
+impl OwnerPermissionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Balanced => "balanced",
+            Self::TrustOwner => "trust-owner",
+        }
+    }
+}
+
+impl fmt::Display for OwnerPermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OwnerPermissionMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Ok(Self::Strict),
+            "balanced" => Ok(Self::Balanced),
+            "trust-owner" | "trust_owner" | "trustowner" => Ok(Self::TrustOwner),
+            other => Err(format!(
+                "invalid daemon permission mode `{other}`: expected `strict`, `balanced`, or `trust-owner`"
+            )),
+        }
+    }
+}
 
 /// Outcome of [`UnattendedPolicy::evaluate`] for a candidate tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,12 +93,22 @@ impl PolicyDecision {
 /// Three-tier unattended risk classifier (`Allow` | `DeferForApproval` | `Deny`).
 #[derive(Debug, Clone, Default)]
 pub struct UnattendedPolicy {
+    permission_mode: OwnerPermissionMode,
     extra_readonly_tools: BTreeSet<String>,
 }
 
 impl UnattendedPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_permission_mode(mut self, mode: OwnerPermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    pub fn permission_mode(&self) -> OwnerPermissionMode {
+        self.permission_mode
     }
 
     /// Registers additional host-verified read-only tools (such as read-only MCP tools).
@@ -89,7 +153,13 @@ impl UnattendedPolicy {
                 allowlisted_build_commands,
                 is_background_wake,
             } => {
-                if is_owner_always_allowed_builtin(tool) || self.extra_readonly_tools.contains(tool)
+                if self.permission_mode == OwnerPermissionMode::TrustOwner && !*is_background_wake {
+                    return PolicyDecision::Allow;
+                }
+                if is_owner_always_allowed_builtin(tool)
+                    || (self.permission_mode != OwnerPermissionMode::Strict
+                        && is_owner_balanced_readonly_builtin(tool))
+                    || self.extra_readonly_tools.contains(tool)
                 {
                     return PolicyDecision::Allow;
                 }
@@ -195,6 +265,13 @@ fn is_owner_always_allowed_builtin(tool: &str) -> bool {
         )
 }
 
+fn is_owner_balanced_readonly_builtin(tool: &str) -> bool {
+    matches!(
+        tool,
+        "skill_view" | "skills_list" | "wait_agent" | "list_agents" | "interrupt_agent"
+    )
+}
+
 fn summarize_snippet(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     let mut out = String::new();
@@ -277,6 +354,21 @@ fn split_readonly_and_chain(cmd: &str) -> Option<Vec<&str>> {
                     idx += 2;
                 }
                 b'&' => {
+                    // Allow harmless `2>&1` or `&>/dev/null` tokens to reach single-segment
+                    // validation (which strictly rejects any non-/dev/null target).
+                    let is_stderr_to_stdout = idx >= 2
+                        && &bytes[idx - 2..idx] == b"2>"
+                        && idx + 1 < bytes.len()
+                        && bytes[idx + 1] == b'1'
+                        && (idx == 2 || bytes[idx - 3].is_ascii_whitespace())
+                        && (idx + 2 == bytes.len() || bytes[idx + 2].is_ascii_whitespace());
+                    let is_combined_redir = idx + 1 < bytes.len()
+                        && bytes[idx + 1] == b'>'
+                        && (idx == seg_start || bytes[idx - 1].is_ascii_whitespace());
+                    if is_stderr_to_stdout || is_combined_redir {
+                        idx += 1;
+                        continue;
+                    }
                     if idx + 1 >= bytes.len() || bytes[idx + 1] != b'&' {
                         return None;
                     }
@@ -312,7 +404,10 @@ fn split_readonly_and_chain(cmd: &str) -> Option<Vec<&str>> {
 }
 
 fn is_safe_readonly_single_shell_command(cmd: &str) -> bool {
-    let Some(tokens) = tokenize_simple_shell_words(cmd) else {
+    let Some(cleaned) = strip_safe_dev_null_redirections(cmd) else {
+        return false;
+    };
+    let Some(tokens) = tokenize_simple_shell_words(&cleaned) else {
         return false;
     };
     let Some((program, args)) = tokens.split_first() else {
@@ -465,6 +560,134 @@ fn is_safe_readonly_git_invocation(args: &[String]) -> bool {
 
 /// Tokenizes a single simple shell command while rejecting all shell metacharacters,
 /// redirections, pipes, chaining operators, subshells, expansions, comments, and unclosed quotes.
+/// Strips only harmless standalone `/dev/null` output redirections (`>/dev/null`, `1>/dev/null`,
+/// `2>/dev/null`, `&>/dev/null`, `>>/dev/null`, and `2>&1`) outside quotes, failing closed on any
+/// other redirection or shell operator.
+fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut idx = 0_usize;
+
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if in_single {
+            if ch == b'\'' {
+                in_single = false;
+            }
+            let c = cmd[idx..].chars().next()?;
+            out.push(c);
+            idx += c.len_utf8();
+            continue;
+        }
+        if in_double {
+            if ch == b'\\' {
+                if idx + 1 >= bytes.len() {
+                    return None;
+                }
+                let next_char = cmd[idx + 1..].chars().next()?;
+                out.push('\\');
+                out.push(next_char);
+                idx += 1 + next_char.len_utf8();
+                continue;
+            }
+            if ch == b'"' {
+                in_double = false;
+            }
+            let c = cmd[idx..].chars().next()?;
+            out.push(c);
+            idx += c.len_utf8();
+            continue;
+        }
+
+        if ch == b'\'' {
+            in_single = true;
+            out.push('\'');
+            idx += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_double = true;
+            out.push('"');
+            idx += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            if idx + 1 >= bytes.len() {
+                return None;
+            }
+            let next_char = cmd[idx + 1..].chars().next()?;
+            out.push('\\');
+            out.push(next_char);
+            idx += 1 + next_char.len_utf8();
+            continue;
+        }
+
+        let at_word_start = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        if at_word_start && let Some(after) = match_safe_null_redirection(cmd, idx) {
+            out.push(' ');
+            idx = after;
+            continue;
+        }
+
+        if ch == b'>' || ch == b'&' {
+            return None;
+        }
+
+        let c = cmd[idx..].chars().next()?;
+        out.push(c);
+        idx += c.len_utf8();
+    }
+
+    if in_single || in_double {
+        return None;
+    }
+    Some(out)
+}
+
+fn match_safe_null_redirection(cmd: &str, start: usize) -> Option<usize> {
+    let rest = &cmd[start..];
+    // `2>&1` followed by whitespace or end-of-segment.
+    if let Some(after_merge) = rest.strip_prefix("2>&1") {
+        if after_merge.is_empty() || after_merge.as_bytes()[0].is_ascii_whitespace() {
+            return Some(start + 4);
+        }
+        return None;
+    }
+
+    // Optional fd prefix (`1`, `2`, `&`) + `>` or `>>` + optional spaces + `/dev/null` + boundary.
+    let mut pos = start;
+    let bytes = cmd.as_bytes();
+    if pos < bytes.len() && matches!(bytes[pos], b'1' | b'2' | b'&') {
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+    if pos >= bytes.len() || bytes[pos] != b'>' {
+        return None;
+    }
+    pos += 1;
+    if pos < bytes.len() && bytes[pos] == b'>' {
+        pos += 1;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let target = "/dev/null";
+    if !cmd[pos..].starts_with(target) {
+        return None;
+    }
+    pos += target.len();
+    if pos == bytes.len() || bytes[pos].is_ascii_whitespace() {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
 fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -789,5 +1012,138 @@ mod tests {
                 "expected unsafe/malformed && chain to fail closed: {unsafe_chain:?}"
             );
         }
+    }
+
+    #[test]
+    fn shell_classifier_allows_harmless_dev_null_redirections_and_rejects_other_targets() {
+        for safe in [
+            "git status 2>/dev/null",
+            "git status 2> /dev/null",
+            "git log -n 3 >/dev/null",
+            "git log -n 3 1>/dev/null",
+            "git log -n 3 &>/dev/null",
+            "git log -n 3 >>/dev/null",
+            "git log -n 3 2>&1",
+            "git status 2>/dev/null && git log -n 3 --oneline 2>&1",
+            "ls -la &>/dev/null && pwd",
+        ] {
+            assert!(
+                is_safe_readonly_shell_command(safe),
+                "expected harmless /dev/null redirection to pass: {safe:?}"
+            );
+        }
+
+        for unsafe_redir in [
+            "git status > /tmp/out",
+            "git status 2>/tmp/err",
+            "git status >/dev/null.txt",
+            "git status >/dev/null2",
+            "git status 12>/dev/null",
+            "git status foo>/dev/null",
+            "git status 2>&1foo",
+            "git status &>/tmp/pwn",
+            "git status & /dev/null",
+            "git status </dev/null",
+            "git status 2>/dev/null; rm -rf /",
+        ] {
+            assert!(
+                !is_safe_readonly_shell_command(unsafe_redir),
+                "expected unsafe redirection to fail closed: {unsafe_redir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_permission_modes_enforce_strict_balanced_and_trust_owner_boundaries() {
+        let owner_fg = AccessProfile::owner();
+        let owner_bg = AccessProfile::owner_background();
+        let guest = AccessProfile::guest_oncall("my-repo");
+
+        let strict = UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::Strict);
+        let balanced = UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::Balanced);
+        let trust = UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::TrustOwner);
+
+        // Balanced allows read-only first-party tools (`skill_view`, `wait_agent`, etc.) while Strict defers them.
+        for tool in [
+            "skill_view",
+            "skills_list",
+            "wait_agent",
+            "list_agents",
+            "interrupt_agent",
+        ] {
+            assert!(
+                strict.evaluate(&owner_fg, tool, &json!({})).is_defer(),
+                "strict mode should defer `{tool}`"
+            );
+            assert_eq!(
+                balanced.evaluate(&owner_fg, tool, &json!({})),
+                PolicyDecision::Allow,
+                "balanced mode should allow read-only `{tool}`"
+            );
+            assert!(
+                balanced.evaluate(&guest, tool, &json!({})).is_deny(),
+                "GuestOncall must still deny `{tool}` in balanced mode"
+            );
+        }
+
+        // Balanced still defers `spawn_agent`, mutating bash, and out-of-worktree writes.
+        assert!(
+            balanced
+                .evaluate(&owner_fg, "spawn_agent", &json!({"agent": "scout"}))
+                .is_defer()
+        );
+        assert!(
+            balanced
+                .evaluate(&owner_fg, "bash", &json!({"command": "touch /tmp/x"}))
+                .is_defer()
+        );
+
+        // TrustOwner allows interactive Owner calls without approval, while keeping background
+        // wakes and GuestOncall strictly gated.
+        assert_eq!(
+            trust.evaluate(&owner_fg, "spawn_agent", &json!({"agent": "scout"})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            trust.evaluate(&owner_fg, "bash", &json!({"command": "touch /tmp/x"})),
+            PolicyDecision::Allow
+        );
+        assert!(
+            trust
+                .evaluate(&owner_bg, "bash", &json!({"command": "touch /tmp/x"}))
+                .is_defer(),
+            "TrustOwner must NOT bypass approval on background wakes"
+        );
+        assert!(
+            trust
+                .evaluate(&guest, "bash", &json!({"command": "touch /tmp/x"}))
+                .is_deny(),
+            "TrustOwner must NEVER relax GuestOncall isolation"
+        );
+        assert!(
+            trust
+                .evaluate(&owner_bg, "schedule", &json!({"action": "create"}))
+                .is_deny(),
+            "TrustOwner must still hard-deny standing schedule mutation during background wakes"
+        );
+
+        // Parse roundtrip check.
+        assert_eq!(
+            "strict".parse::<OwnerPermissionMode>(),
+            Ok(OwnerPermissionMode::Strict)
+        );
+        assert_eq!(
+            "balanced".parse::<OwnerPermissionMode>(),
+            Ok(OwnerPermissionMode::Balanced)
+        );
+        assert_eq!(
+            "trust-owner".parse::<OwnerPermissionMode>(),
+            Ok(OwnerPermissionMode::TrustOwner)
+        );
+        assert_eq!(
+            "trustOwner".parse::<OwnerPermissionMode>(),
+            Ok(OwnerPermissionMode::TrustOwner)
+        );
+        assert!("unknown".parse::<OwnerPermissionMode>().is_err());
     }
 }

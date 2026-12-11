@@ -1082,6 +1082,9 @@ permissions (world- or group-accessible files and symlinks are rejected with exi
 
 ```json
 {
+  "daemon": {
+    "permissionMode": "balanced"
+  },
   "feishu": {
     "enabled": true,
     "domain": "feishu",
@@ -1098,6 +1101,13 @@ permissions (world- or group-accessible files and symlinks are rejected with exi
 chmod 600 ~/.pi/agent/channels.json
 ```
 
+- `"daemon.permissionMode"` (or `--permission-mode` / `PI_DAEMON_PERMISSION_MODE`) selects the
+  Owner unattended permission tier: `"strict"`, `"balanced"` (default: auto-allows read-only
+  first-party tools like `skill_view` / `wait_agent`, read-only MCP tools, and harmless `/dev/null`
+  shell redirections, and offers a session-scoped **Allow Tool (Session)** approval button for
+  non-`bash` tools), or `"trust-owner"` (auto-allows direct Owner prompts while keeping `GuestOncall`
+  and background timer/alert wakes strictly gated). Hot-reloads on `pi daemon reload` when not
+  pinned by CLI flags.
 - Set `"domain": "lark"` for international Lark (`https://open.larksuite.com`) or an `http(s)://`
   custom base URL for internal proxies/testing.
 - Inline `"appSecret"` is accepted inside the `0600` file when `"appSecretEnv"` is omitted.

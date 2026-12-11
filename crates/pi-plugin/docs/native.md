@@ -394,11 +394,12 @@ impl ChannelPlugin for MyChannel {
 
 - **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
   `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`45`), `kind = NativePluginKind::Channel as u32` (`3`),
-  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`2`), alongside `pi_channel_plugin_create_v45`
-  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `2` adds the
-  channel-neutral `OutboundAttachment` / `OutboundAttachmentKind` types and
-  `OutboundDelivery::attachments` (leaving `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for
-  non-channel plugins). `NativePluginLoader` verifies both the exact-build `build_fingerprint` and
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`3`), alongside `pi_channel_plugin_create_v45`
+  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `3` adds
+  `ApprovalAction::ApproveForSession` for reusable session-scoped tool approvals (building on
+  Channel ABI `2`'s `OutboundAttachment` / `OutboundAttachmentKind` and `OutboundDelivery::attachments`,
+  leaving `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins). `NativePluginLoader`
+  verifies both the exact-build `build_fingerprint` and
   `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v45`
   (returning `NativePluginError::ChannelAbiMismatch` on mismatch).
   See `plugins/channels/pi-plugin-feishu/examples/feishu_cdylib.rs` for a configured
@@ -428,10 +429,10 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 2**).
-Channel ABI 2 extends `OutboundDelivery` with channel-neutral `attachments: Vec<OutboundAttachment>`
-(`OutboundAttachmentKind::{Image, File}`) while keeping `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged
-for non-channel plugins. ABI 45 introduced daemon-level `ChannelPlugin` support
+The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 3**).
+Channel ABI 3 adds `ApprovalAction::ApproveForSession` for session-scoped tool approvals, extending
+Channel ABI 2's channel-neutral `OutboundDelivery::attachments` (`OutboundAttachmentKind::{Image, File}`)
+while keeping `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins. ABI 45 introduced daemon-level `ChannelPlugin` support
 (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION`, layout-invariant
 `NativePluginDescriptorV1::channel_abi_version`, `ChannelPluginCreateV45` /
 `pi_channel_plugin_create_v45`, and `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`), and

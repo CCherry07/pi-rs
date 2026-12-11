@@ -23,9 +23,9 @@ use pi_daemon::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, ChannelThreadContextTool, DaemonError,
     DaemonStore, DueTimerJob, DueTimerSource, DurableInbox, DurableOutbox, FinalizeRunOutcome,
     GlobalTimerTicker, InboxClaim, NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, OutboxTarget,
-    PairingService, RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
-    UnattendedPolicy, apply_chain_depth_to_environment, effective_chain_depth_for_claim,
-    resume_prompt_for_approval_resolution,
+    OwnerPermissionMode, PairingService, RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint,
+    TimerRunOutcome, UnattendedPolicy, apply_chain_depth_to_environment,
+    effective_chain_depth_for_claim, resume_prompt_for_approval_resolution,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
@@ -910,6 +910,7 @@ pub struct CodingDaemonSessionRunner {
     channel_driver: Option<Arc<ChannelPluginDriver>>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
+    permission_mode: Arc<std::sync::RwLock<OwnerPermissionMode>>,
     extra_readonly_tools: BTreeSet<String>,
     base_allowlisted_build_commands: Vec<String>,
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
@@ -1008,6 +1009,7 @@ impl CodingDaemonSessionRunner {
             channel_driver: None,
             js_plugin_host: None,
             mcp_oauth_host: None,
+            permission_mode: Arc::new(std::sync::RwLock::new(OwnerPermissionMode::default())),
             extra_readonly_tools: BTreeSet::new(),
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
@@ -1056,6 +1058,29 @@ impl CodingDaemonSessionRunner {
             }
         }
         self
+    }
+
+    pub fn with_permission_mode(self, mode: OwnerPermissionMode) -> Self {
+        *self
+            .permission_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+        self
+    }
+
+    pub fn with_shared_permission_mode(
+        mut self,
+        mode: Arc<std::sync::RwLock<OwnerPermissionMode>>,
+    ) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    pub fn permission_mode(&self) -> OwnerPermissionMode {
+        *self
+            .permission_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn with_allowlisted_build_commands(
@@ -1914,8 +1939,10 @@ impl CodingDaemonSessionRunner {
         let state_for_daemon_plugin = Arc::clone(&state);
 
         let approvals = self.approvals.clone();
-        let policy =
-            UnattendedPolicy::new().with_readonly_tools(self.extra_readonly_tools.iter().cloned());
+        let shared_permission_mode = Arc::clone(&self.permission_mode);
+        let policy = UnattendedPolicy::new()
+            .with_permission_mode(self.permission_mode())
+            .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
         let state_for_approval_gate = Arc::clone(&state);
 
         let mut overlay = SessionGenerationOverlay::new();
@@ -1942,6 +1969,7 @@ impl CodingDaemonSessionRunner {
                 let clock_state = Arc::clone(&state_for_approval_gate);
                 let mut gate = ApprovalGatePlugin::new(approvals.clone())
                     .with_policy(policy.clone())
+                    .with_shared_permission_mode(Arc::clone(&shared_permission_mode))
                     .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
                     .with_clock(move || clock_state.effective_now_ms());
                 if let Some(sid) = state_for_approval_gate.session_id_hint() {

@@ -278,6 +278,9 @@ pub(crate) enum CliCommand {
     Approve {
         /// Identifier of the pending approval (`PendingApproval.approval_id`).
         approval_id: String,
+        /// Also pre-authorize subsequent calls to this tool for the rest of the session (non-bash tools).
+        #[arg(long)]
+        session: bool,
         /// Render the approval resolution as machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -320,6 +323,9 @@ pub(crate) enum DaemonCommand {
         /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
         #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
         idle_ttl_ms: Option<u64>,
+        /// Owner permission tier (`strict`, `balanced`, or `trust-owner`). Defaults to `channels.json` or `balanced`.
+        #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
+        permission_mode: Option<String>,
         /// Render startup status as machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -338,6 +344,9 @@ pub(crate) enum DaemonCommand {
         /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
         #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
         idle_ttl_ms: Option<u64>,
+        /// Owner permission tier (`strict`, `balanced`, or `trust-owner`). Defaults to `channels.json` or `balanced`.
+        #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
+        permission_mode: Option<String>,
     },
     /// Query health, queue depths, active channels, pending approvals, and cached sessions over `daemon.sock`.
     Status {

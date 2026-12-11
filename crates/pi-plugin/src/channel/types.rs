@@ -126,6 +126,8 @@ pub enum ReplyPolicy {
 )]
 pub enum ApprovalAction {
     Approve,
+    /// Approve this tool call and pre-authorize subsequent calls to the same tool in this session.
+    ApproveForSession,
     Reject {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -831,8 +833,8 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn channel_plugin_abi_version_is_bumped_to_2_while_native_abi_stays_45() {
-        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 2);
+    fn channel_plugin_abi_version_is_bumped_to_3_while_native_abi_stays_45() {
+        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 3);
         assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
     }
 }

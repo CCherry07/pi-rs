@@ -43,6 +43,9 @@ pub type ChannelFactoryReloadFn =
 /// Dynamic query closure returning the bound `local-webhook` loopback address, when active.
 pub type WebhookAddrProbe = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
+/// Dynamic query closure returning the currently active [`crate::OwnerPermissionMode`].
+pub type PermissionModeProbe = Arc<dyn Fn() -> crate::OwnerPermissionMode + Send + Sync>;
+
 /// Execution summary returned by [`DaemonSessionHost::execute_claim`].
 #[derive(Debug, Clone)]
 pub struct HostClaimOutcome {
@@ -118,6 +121,7 @@ pub struct DaemonEngineOptions {
     pub prepare_context: PrepareContext,
     pub channel_reload_fn: Option<ChannelFactoryReloadFn>,
     pub webhook_addr_probe: Option<WebhookAddrProbe>,
+    pub permission_mode_probe: Option<PermissionModeProbe>,
 }
 
 impl std::fmt::Debug for DaemonEngineOptions {
@@ -149,6 +153,7 @@ impl Default for DaemonEngineOptions {
             prepare_context: PrepareContext::default(),
             channel_reload_fn: None,
             webhook_addr_probe: None,
+            permission_mode_probe: None,
         }
     }
 }
@@ -886,6 +891,11 @@ async fn dispatch_ipc_request(
                 active_in_memory_sessions: state.host.active_in_memory_session_count(),
                 outbox: state.outbox.status_counts()?,
                 default_owner_route: state.pairing.default_owner_route()?,
+                permission_mode: state
+                    .options
+                    .permission_mode_probe
+                    .as_ref()
+                    .map(|probe| probe()),
             };
             Ok(IpcResponse::Status {
                 status: Box::new(status),
@@ -972,10 +982,15 @@ async fn dispatch_ipc_request(
         IpcRequest::Approve {
             approval_id,
             actor_id,
+            session_wide,
         } => resolve_and_wake_approval(
             state,
             &approval_id,
-            ApprovalAction::Approve,
+            if session_wide {
+                ApprovalAction::ApproveForSession
+            } else {
+                ApprovalAction::Approve
+            },
             actor_id,
             now_ms,
         ),

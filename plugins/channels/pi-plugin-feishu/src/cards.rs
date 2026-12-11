@@ -627,6 +627,16 @@ pub(crate) fn build_approval_card_json(delivery: &OutboundDelivery, body_chunk: 
     let approve_label =
         find_action_label(&delivery.actions, |a| matches!(a, ApprovalAction::Approve))
             .unwrap_or("✅ 批准执行");
+    let approve_session_label = find_action_label(&delivery.actions, |a| {
+        matches!(a, ApprovalAction::ApproveForSession)
+    })
+    .map(|raw| {
+        if raw.eq_ignore_ascii_case("Allow Tool (Session)") {
+            "🔓 本会话放行此工具"
+        } else {
+            raw
+        }
+    });
     let reject_label = find_action_label(&delivery.actions, |a| {
         matches!(a, ApprovalAction::Reject { .. })
     })
@@ -640,10 +650,85 @@ pub(crate) fn build_approval_card_json(delivery: &OutboundDelivery, body_chunk: 
 
     let approve_value =
         build_approval_callback_value(approval_id, "approve", &delivery.target, summary);
+    let approve_session_value = approve_session_label.map(|_| {
+        build_approval_callback_value(approval_id, "approve_session", &delivery.target, summary)
+    });
     let reject_value =
         build_approval_callback_value(approval_id, "reject", &delivery.target, summary);
     let revise_value =
         build_approval_callback_value(approval_id, "revise", &delivery.target, summary);
+
+    let mut action_columns = vec![json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "elements": [
+            {
+                "tag": "button",
+                "name": "approve_btn",
+                "type": "primary",
+                "width": "fill",
+                "text": {
+                    "tag": "plain_text",
+                    "content": approve_label
+                },
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": approve_value
+                    }
+                ]
+            }
+        ]
+    })];
+    if let (Some(label), Some(value)) = (approve_session_label, approve_session_value) {
+        action_columns.push(json!({
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "button",
+                    "name": "approve_session_btn",
+                    "type": "default",
+                    "width": "fill",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": label
+                    },
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": value
+                        }
+                    ]
+                }
+            ]
+        }));
+    }
+    action_columns.push(json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "elements": [
+            {
+                "tag": "button",
+                "name": "reject_btn",
+                "type": "danger",
+                "width": "fill",
+                "text": {
+                    "tag": "plain_text",
+                    "content": reject_label
+                },
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": reject_value
+                    }
+                ]
+            }
+        ]
+    }));
 
     json!({
         "schema": "2.0",
@@ -671,54 +756,7 @@ pub(crate) fn build_approval_card_json(delivery: &OutboundDelivery, body_chunk: 
                     "tag": "column_set",
                     "flex_mode": "none",
                     "horizontal_spacing": "small",
-                    "columns": [
-                        {
-                            "tag": "column",
-                            "width": "weighted",
-                            "weight": 1,
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "name": "approve_btn",
-                                    "type": "primary",
-                                    "width": "fill",
-                                    "text": {
-                                        "tag": "plain_text",
-                                        "content": approve_label
-                                    },
-                                    "behaviors": [
-                                        {
-                                            "type": "callback",
-                                            "value": approve_value
-                                        }
-                                    ]
-                                }
-                            ]
-                        },
-                        {
-                            "tag": "column",
-                            "width": "weighted",
-                            "weight": 1,
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "name": "reject_btn",
-                                    "type": "danger",
-                                    "width": "fill",
-                                    "text": {
-                                        "tag": "plain_text",
-                                        "content": reject_label
-                                    },
-                                    "behaviors": [
-                                        {
-                                            "type": "callback",
-                                            "value": reject_value
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    ]
+                    "columns": action_columns
                 },
                 {
                     "tag": "form",
@@ -768,6 +806,12 @@ pub(crate) fn build_locked_approval_card_json(
 ) -> Value {
     let (template, header_title, status_line, extra_detail) = match action {
         ApprovalAction::Approve => ("green", "✅ 审批已批准", "已批准执行", None),
+        ApprovalAction::ApproveForSession => (
+            "green",
+            "✅ 审批已批准（本会话放行）",
+            "已批准执行，本会话内同类工具免重复审批",
+            None,
+        ),
         ApprovalAction::Reject { reason } => (
             "red",
             "❌ 审批已拒绝",
@@ -1361,6 +1405,110 @@ mod tests {
                 decision: ApprovalAction::Revise {
                     instruction: "Run dry-run first".to_owned()
                 },
+                actor_id: "ou_owner_1".to_owned(),
+            }
+        );
+
+        // Verify a 2-button delivery (e.g. `bash`) does NOT render `approve_session`.
+        assert!(
+            buttons
+                .iter()
+                .filter_map(|btn| button_callback_value(btn))
+                .all(|val| val["decision"] != "approve_session"),
+            "2-button approval delivery must not emit approve_session button"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_card_renders_session_wide_button_when_offered_and_roundtrips_callback() {
+        let thread = ThreadKey::new("feishu", "oc_dm_session_btn");
+        let delivery = OutboundDelivery::new(
+            "del-appr-sess",
+            thread.clone(),
+            OutboundLevel::ApprovalRequest,
+            "**Approval Required** (`appr-88`)\n\n- **Tool**: `spawn_agent`",
+        )
+        .with_title("Approval required: spawn_agent")
+        .with_approval_id("appr-88")
+        .with_actions(vec![
+            OutboundActionButton {
+                id: "approve:appr-88".to_owned(),
+                label: "Approve".to_owned(),
+                style: OutboundButtonStyle::Primary,
+                approval_id: Some("appr-88".to_owned()),
+                action: Some(ApprovalAction::Approve),
+            },
+            OutboundActionButton {
+                id: "approve-session:appr-88".to_owned(),
+                label: "Allow Tool (Session)".to_owned(),
+                style: OutboundButtonStyle::Secondary,
+                approval_id: Some("appr-88".to_owned()),
+                action: Some(ApprovalAction::ApproveForSession),
+            },
+            OutboundActionButton {
+                id: "reject:appr-88".to_owned(),
+                label: "Reject".to_owned(),
+                style: OutboundButtonStyle::Danger,
+                approval_id: Some("appr-88".to_owned()),
+                action: Some(ApprovalAction::Reject { reason: None }),
+            },
+        ]);
+
+        let card = build_approval_card_json(&delivery, &delivery.body);
+        let mut buttons = Vec::new();
+        collect_elements_by_tag(&card, "button", &mut buttons);
+        let session_btn = buttons
+            .iter()
+            .find(|btn| {
+                button_callback_value(btn).and_then(|v| v.get("decision").and_then(Value::as_str))
+                    == Some("approve_session")
+            })
+            .expect("3-button approval card must render approve_session button");
+        assert_eq!(session_btn["text"]["content"], "🔓 本会话放行此工具");
+
+        let session_val = button_callback_value(session_btn).unwrap().clone();
+        let options = FeishuOptions {
+            domain: "http://127.0.0.1:9".to_owned(),
+            app_id: "cli_roundtrip".to_owned(),
+            app_secret: Some("sec_roundtrip".to_owned()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(CaptureInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        let raw = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_rt_sess_88", "event_type": "card.action.trigger" },
+            "event": {
+                "operator": { "open_id": "ou_owner_1" },
+                "action": { "tag": "button", "value": session_val },
+                "context": { "open_message_id": "om_card_88", "open_chat_id": "oc_dm_session_btn" }
+            }
+        }))
+        .unwrap();
+
+        let outcome = router
+            .handle_ws_data_frame(MESSAGE_TYPE_CARD, &raw, &runtime)
+            .await;
+        let data = outcome.data_json.expect("sync card response");
+        assert_eq!(data["toast"]["type"], "success");
+        assert!(
+            data["card"]["data"]["header"]["title"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("本会话放行")
+        );
+
+        let admitted = inbox.items.lock().await;
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted[0].kind,
+            InboundKind::ApprovalDecision {
+                approval_id: "appr-88".to_owned(),
+                decision: ApprovalAction::ApproveForSession,
                 actor_id: "ou_owner_1".to_owned(),
             }
         );

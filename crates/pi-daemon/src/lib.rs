@@ -26,12 +26,14 @@ use std::path::PathBuf;
 pub use approval_gate::{
     APPROVAL_GATE_PLUGIN_ID, ApprovalGatePlugin, ApprovalGrant, ApprovalResolution,
     ApprovalService, ApprovalStatus, ApprovalStore, DEFAULT_APPROVAL_GRANT_TTL_MS,
-    DEFAULT_PENDING_APPROVAL_TTL_MS, InlineApprovalDecision, InlineApprovalRequest, InlineApprover,
-    InlineApproverGuard, PendingApproval, resume_prompt_for_approval_resolution,
+    DEFAULT_PENDING_APPROVAL_TTL_MS, DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS, InlineApprovalDecision,
+    InlineApprovalRequest, InlineApprover, InlineApproverGuard, PendingApproval,
+    SESSION_TOOL_WILDCARD_HASH, resume_prompt_for_approval_resolution,
 };
 pub use engine::{
     BoundDaemonEngine, ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions,
-    DaemonSessionHost, HostClaimOutcome, LiveEventSink, SpawnedDaemonEngine, WebhookAddrProbe,
+    DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe, SpawnedDaemonEngine,
+    WebhookAddrProbe,
 };
 pub use fs_guard::PrivateDaemonDir;
 pub use inbox::{
@@ -51,8 +53,8 @@ pub use outbox::{
 };
 pub use pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService};
 pub use permissions::{
-    PolicyDecision, UnattendedPolicy, canonical_args_hash, canonical_json_string,
-    is_safe_readonly_shell_command,
+    OwnerPermissionMode, PolicyDecision, UnattendedPolicy, canonical_args_hash,
+    canonical_json_string, is_safe_readonly_shell_command,
 };
 pub use store::{DaemonStore, SCHEMA_VERSION};
 pub use supervisor::{

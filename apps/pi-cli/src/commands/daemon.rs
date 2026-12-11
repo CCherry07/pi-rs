@@ -3,7 +3,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use pi_coding::{
@@ -14,8 +14,8 @@ use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
     DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
     LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OncallGroupSpec,
-    PairingService, PrivateDaemonDir, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
-    run_supervisor_with_options,
+    OwnerPermissionMode, PairingService, PrivateDaemonDir, SupervisorOptions, WorkerExit,
+    exit_code_for_daemon_error, run_supervisor_with_options,
 };
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
@@ -38,13 +38,16 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             webhook_addr,
             webhook_secret,
             idle_ttl_ms,
+            permission_mode,
             json,
         } => {
+            let parsed_mode = parse_optional_permission_mode(permission_mode.as_deref())?;
             run_start(
                 cli,
                 *webhook_addr,
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
+                parsed_mode,
                 *json,
             )
             .await
@@ -54,13 +57,16 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             webhook_addr,
             webhook_secret,
             idle_ttl_ms,
+            permission_mode,
         } => {
+            let parsed_mode = parse_optional_permission_mode(permission_mode.as_deref())?;
             run_foreground(
                 cli,
                 *no_supervisor,
                 *webhook_addr,
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
+                parsed_mode,
             )
             .await
         }
@@ -105,12 +111,13 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
 pub(crate) async fn run_approve(
     cli: &Cli,
     approval_id: &str,
+    session_wide: bool,
     json_output: bool,
 ) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
     let (resolution, wake_receipt_id) = client
-        .approve(approval_id, Some("cli:owner".to_owned()))
+        .approve_with_scope(approval_id, Some("cli:owner".to_owned()), session_wide)
         .await
         .map_err(|err| format_ipc_error(&agent_dir, err))?;
 
@@ -119,10 +126,18 @@ pub(crate) async fn run_approve(
             "approval": resolution.approval,
             "grant": resolution.grant,
             "wakeReceiptId": wake_receipt_id,
+            "sessionWide": session_wide,
         });
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else if session_wide {
+        println!(
+            "Approved {} for tool `{}` on session {} (session-wide tool grant minted; session woken).",
+            resolution.approval.approval_id,
+            resolution.approval.tool_name,
+            resolution.approval.session_id
         );
     } else {
         println!(
@@ -269,6 +284,7 @@ async fn run_start(
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
+    permission_mode: Option<OwnerPermissionMode>,
     json_output: bool,
 ) -> Result<i32, String> {
     let config = resolve_app_config(cli)?;
@@ -348,6 +364,9 @@ async fn run_start(
     }
     if let Some(ms) = idle_ttl_ms {
         cmd.arg("--idle-ttl-ms").arg(ms.to_string());
+    }
+    if let Some(mode) = permission_mode {
+        cmd.arg("--permission-mode").arg(mode.as_str());
     }
     if let Some(secret) = webhook_secret {
         cmd.env("PI_DAEMON_WEBHOOK_SECRET", secret);
@@ -535,10 +554,32 @@ where
     Ok(())
 }
 
-fn load_feishu_channel_options(agent_dir: &Path) -> Result<Option<FeishuOptions>, String> {
-    load_feishu_channel_options_with_env(agent_dir, |key| std::env::var(key).ok())
+fn parse_optional_permission_mode(
+    raw: Option<&str>,
+) -> Result<Option<OwnerPermissionMode>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => value.parse::<OwnerPermissionMode>().map(Some),
+        None => Ok(None),
+    }
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct DaemonSectionConfig {
+    permission_mode: Option<OwnerPermissionMode>,
+}
+
+#[derive(Debug, Default)]
+struct LoadedChannelsConfig {
+    feishu: Option<FeishuOptions>,
+    daemon_permission_mode: Option<OwnerPermissionMode>,
+}
+
+fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
+    load_channels_config_with_env(agent_dir, |key| std::env::var(key).ok())
+}
+
+#[cfg(test)]
 fn load_feishu_channel_options_with_env<F>(
     agent_dir: &Path,
     get_env: F,
@@ -546,10 +587,21 @@ fn load_feishu_channel_options_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    load_channels_config_with_env(agent_dir, get_env).map(|cfg| cfg.feishu)
+}
+
+fn load_channels_config_with_env<F>(
+    agent_dir: &Path,
+    get_env: F,
+) -> Result<LoadedChannelsConfig, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let path = agent_dir.join(CHANNELS_CONFIG_FILE_NAME);
     let env_secret = get_env("FEISHU_APP_SECRET")
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    let mut daemon_permission_mode = None;
 
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -638,6 +690,19 @@ where
                 ));
             };
 
+            if let Some(daemon_val) = root_obj.get("daemon")
+                && !daemon_val.is_null()
+            {
+                let daemon_cfg: DaemonSectionConfig = serde_json::from_value(daemon_val.clone())
+                    .map_err(|err| {
+                        format!(
+                            "invalid `daemon` configuration in {}: {err}",
+                            path.display()
+                        )
+                    })?;
+                daemon_permission_mode = daemon_cfg.permission_mode;
+            }
+
             if let Some(feishu_val) = root_obj.get(FEISHU_CHANNEL_ID)
                 && !feishu_val.is_null()
             {
@@ -658,7 +723,10 @@ where
                     })?;
 
                 if !options.enabled {
-                    return Ok(None);
+                    return Ok(LoadedChannelsConfig {
+                        feishu: None,
+                        daemon_permission_mode,
+                    });
                 }
 
                 if options
@@ -678,7 +746,10 @@ where
                     )
                 })?;
 
-                return Ok(Some(options));
+                return Ok(LoadedChannelsConfig {
+                    feishu: Some(options),
+                    daemon_permission_mode,
+                });
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -691,7 +762,10 @@ where
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
     else {
-        return Ok(None);
+        return Ok(LoadedChannelsConfig {
+            feishu: None,
+            daemon_permission_mode,
+        });
     };
 
     if env_secret.is_none() {
@@ -726,7 +800,10 @@ where
         format!("invalid Feishu environment configuration: {msg}")
     })?;
 
-    Ok(Some(options))
+    Ok(LoadedChannelsConfig {
+        feishu: Some(options),
+        daemon_permission_mode,
+    })
 }
 
 #[derive(Clone)]
@@ -737,6 +814,8 @@ struct ChannelDiscoveryConfig {
     explicit_native_plugins: Vec<PathBuf>,
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<String>,
+    permission_mode_override: Option<OwnerPermissionMode>,
+    shared_permission_mode: Arc<RwLock<OwnerPermissionMode>>,
     tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
 }
 
@@ -765,9 +844,10 @@ impl ChannelDiscoveryConfig {
             })
             .collect();
 
-        // Load and prepare Feishu channel BEFORE touching `tracked_webhooks` so invalid
+        // Load and prepare Feishu + daemon config BEFORE touching live handles so invalid
         // `channels.json` or env configuration fails atomically without disturbing live state.
-        if let Some(feishu_options) = load_feishu_channel_options(&self.agent_dir)?
+        let loaded_channels = load_channels_config(&self.agent_dir)?;
+        if let Some(feishu_options) = loaded_channels.feishu
             && let Some(feishu_plugin) =
                 <FeishuChannelPlugin as ChannelPlugin>::prepare(ctx, feishu_options)
                     .map_err(|err| err.to_string())?
@@ -795,6 +875,15 @@ impl ChannelDiscoveryConfig {
             factories.push(ChannelPluginFactory::pinned(webhook));
         }
 
+        let effective_permission_mode = self
+            .permission_mode_override
+            .or(loaded_channels.daemon_permission_mode)
+            .unwrap_or_default();
+        *self
+            .shared_permission_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = effective_permission_mode;
+
         Ok(factories)
     }
 }
@@ -805,6 +894,7 @@ async fn run_foreground(
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
+    permission_mode: Option<OwnerPermissionMode>,
 ) -> Result<i32, String> {
     let config = resolve_app_config(cli)?;
     let webhook_secret_owned = webhook_secret
@@ -848,6 +938,7 @@ async fn run_foreground(
                         webhook_addr,
                         webhook_secret_owned,
                         idle_ttl_ms,
+                        permission_mode,
                         eng_stop,
                         sup_sig,
                     )
@@ -898,6 +989,7 @@ async fn run_single_daemon_worker(
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<String>,
     idle_ttl_ms: Option<u64>,
+    permission_mode_override: Option<OwnerPermissionMode>,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
     supervisor_signal: pi_plugin::AbortSignal,
 ) -> Result<(), DaemonError> {
@@ -923,6 +1015,8 @@ async fn run_single_daemon_worker(
 
     let tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let shared_permission_mode =
+        Arc::new(RwLock::new(permission_mode_override.unwrap_or_default()));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -930,6 +1024,8 @@ async fn run_single_daemon_worker(
         explicit_native_plugins: config.native_plugins.clone(),
         webhook_addr,
         webhook_secret: webhook_secret.clone(),
+        permission_mode_override,
+        shared_permission_mode: Arc::clone(&shared_permission_mode),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
     };
 
@@ -959,7 +1055,8 @@ async fn run_single_daemon_worker(
     );
 
     let mut runner = CodingDaemonSessionRunner::new(config, store.clone())?
-        .with_channel_driver(Arc::clone(&channel_driver));
+        .with_channel_driver(Arc::clone(&channel_driver))
+        .with_shared_permission_mode(Arc::clone(&shared_permission_mode));
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
         channel_reload_fn: Some(Arc::new({
@@ -978,6 +1075,14 @@ async fn run_single_daemon_worker(
                     .rev()
                     .filter_map(Weak::upgrade)
                     .find_map(|plugin| plugin.local_addr())
+            }
+        })),
+        permission_mode_probe: Some(Arc::new({
+            let shared_permission_mode = Arc::clone(&shared_permission_mode);
+            move || {
+                *shared_permission_mode
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
             }
         })),
         ..DaemonEngineOptions::default()
@@ -1063,6 +1168,9 @@ async fn run_status(cli: &Cli, json_output: bool) -> Result<i32, String> {
             status.channel_generation,
             status.active_channels.join(", ")
         );
+        if let Some(mode) = status.permission_mode {
+            println!("  Permission mode:     {mode}");
+        }
         if let Some(addr) = status.webhook_listen_addr {
             println!("  Webhook listener:    http://{addr}");
         }
@@ -1356,8 +1464,45 @@ mod tests {
             parsed_approve.command,
             Some(CliCommand::Approve {
                 ref approval_id,
+                session: false,
                 json: true
             }) if approval_id == "appr-99"
+        ));
+
+        let (approve_sess_args, approve_sess_ext) = split_extension_flags(vec![
+            "approve".to_owned(),
+            "appr-100".to_owned(),
+            "--session".to_owned(),
+        ]);
+        assert!(approve_sess_ext.is_empty());
+        let parsed_approve_sess =
+            Cli::try_parse_pi_from(approve_sess_args).expect("parse approve --session");
+        assert!(matches!(
+            parsed_approve_sess.command,
+            Some(CliCommand::Approve {
+                ref approval_id,
+                session: true,
+                json: false
+            }) if approval_id == "appr-100"
+        ));
+
+        let (daemon_mode_args, daemon_mode_ext) = split_extension_flags(vec![
+            "daemon".to_owned(),
+            "start".to_owned(),
+            "--permission-mode".to_owned(),
+            "trust-owner".to_owned(),
+        ]);
+        assert!(daemon_mode_ext.is_empty());
+        let parsed_daemon_mode =
+            Cli::try_parse_pi_from(daemon_mode_args).expect("parse daemon start --permission-mode");
+        assert!(matches!(
+            parsed_daemon_mode.command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Start {
+                    ref permission_mode,
+                    ..
+                }
+            }) if permission_mode.as_deref() == Some("trust-owner")
         ));
 
         let parsed_flag_prompt =
@@ -1508,5 +1653,44 @@ mod tests {
             );
             assert!(!perm_err.contains(sentinel));
         }
+
+        // 9. Valid `daemon.permissionMode` in 0600 channels.json parses cleanly, and invalid fails.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "daemon": { "permissionMode": "trust-owner" },
+                "feishu": {
+                    "enabled": true,
+                    "appId": "cli_mode_1",
+                    "appSecret": "sec_mode_1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded =
+            load_channels_config_with_env(agent_dir, no_env).expect("valid daemon section");
+        assert_eq!(
+            loaded.daemon_permission_mode,
+            Some(OwnerPermissionMode::TrustOwner)
+        );
+        assert!(loaded.feishu.is_some());
+
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "daemon": { "permissionMode": "invalid-tier" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bad_mode = load_channels_config_with_env(agent_dir, no_env)
+            .expect_err("invalid daemon.permissionMode must fail");
+        assert!(bad_mode.contains("invalid `daemon` configuration"));
     }
 }
