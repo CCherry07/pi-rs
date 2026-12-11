@@ -2281,6 +2281,20 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
     let log_path = attachments_dir.join("stacktrace.log");
     fs::write(&log_path, "ERROR NullPointerException at Checkout.rs:42\n").unwrap();
 
+    // Out-of-staging host PNG outside `<agent_dir>/daemon/attachments` (plus a symlink escape
+    // inside the staging directory) to prove GuestOncall cannot be tricked into reading arbitrary host images.
+    let outside_png_bytes =
+        pi_media::image::encode_rgba_png(2, 2, [0, 255, 0, 255].repeat(4)).unwrap();
+    let outside_png_b64 = base64::engine::general_purpose::STANDARD.encode(&outside_png_bytes);
+    let outside_png_path = root.join("host-secret-outside-staging.png");
+    fs::write(&outside_png_path, &outside_png_bytes).unwrap();
+    #[cfg(unix)]
+    let escaped_symlink_path = {
+        let link = attachments_dir.join("symlink-escape.png");
+        std::os::unix::fs::symlink(&outside_png_path, &link).unwrap();
+        link
+    };
+
     let provider = MockOpenAiServer::start(vec![
         ScriptedTurn::Reply("Owner inspected the screenshot and stacktrace log."),
         ScriptedTurn::Reply("Guest Oncall inspected the screenshot."),
@@ -2473,7 +2487,20 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
         "owner prompt must retain non-image .log path hint, got: {owner_text}"
     );
 
-    // 2. GuestOncall prompt in allowlisted group with the SAME PNG + .log file.
+    // 2. GuestOncall prompt in allowlisted group with the SAME PNG + .log file + out-of-staging host PNG.
+    let mut guest_attachments = shared_attachments;
+    guest_attachments.push(InboundAttachment {
+        name: "host-secret-outside-staging.png".to_owned(),
+        mime_type: Some("image/png".to_owned()),
+        uri_or_data: outside_png_path.to_string_lossy().into_owned(),
+    });
+    #[cfg(unix)]
+    guest_attachments.push(InboundAttachment {
+        name: "symlink-escape.png".to_owned(),
+        mime_type: Some("image/png".to_owned()),
+        uri_or_data: escaped_symlink_path.to_string_lossy().into_owned(),
+    });
+
     let guest_thread = ThreadKey::thread("local-webhook", "group-oncall-img", "root-img-1");
     inbox
         .admit(
@@ -2482,7 +2509,7 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
                 ChannelPrincipal::new("guest-charlie"),
                 InboundKind::Prompt {
                     text: "Why is checkout failing?".to_owned(),
-                    attachments: shared_attachments,
+                    attachments: guest_attachments,
                     workspace_hint: None,
                     reply_policy: ReplyPolicy::Conversational,
                 },
@@ -2519,9 +2546,17 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
     });
     assert!(
         guest_has_png,
-        "guest oncall request must include data:image/png;base64 image_url block, got: {guest_content:?}"
+        "guest oncall request must include staged data:image/png;base64 image_url block, got: {guest_content:?}"
     );
     let guest_serialized = guest_user_msg.to_string();
+    assert!(
+        !guest_serialized.contains(&outside_png_b64),
+        "guest oncall must never read or forward out-of-staging host PNG images (direct or symlinked): {guest_serialized}"
+    );
+    assert!(
+        !guest_serialized.contains(&outside_png_path.to_string_lossy().into_owned()),
+        "guest oncall must never leak out-of-staging host PNG path: {guest_serialized}"
+    );
     assert!(
         !guest_serialized.contains(&log_path.to_string_lossy().into_owned())
             && !guest_serialized.contains("stacktrace.log"),
@@ -2535,9 +2570,28 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
-    let checkout_repo = root.join("checkout-repo");
     fs::create_dir_all(&agent_dir).unwrap();
+
+    // Place `checkout_repo` inside `CARGO_TARGET_TMPDIR` (strictly OUTSIDE `std::env::temp_dir()`)
+    // so the test genuinely proves `workspace_enter` expands `allowed_attachment_roots`!
+    let target_tmp_base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(target_tmp_base).unwrap();
+    let workspace_temp = tempfile::Builder::new()
+        .prefix("pi-daemon-ws-outside-tmp-")
+        .tempdir_in(target_tmp_base)
+        .unwrap();
+    let checkout_repo = fs::canonicalize(workspace_temp.path())
+        .unwrap()
+        .join("checkout-repo");
     init_git_repo(&checkout_repo);
+
+    let canonical_os_temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert!(
+        !checkout_repo.starts_with(&canonical_os_temp),
+        "test fixture checkout_repo ({}) must live outside std::env::temp_dir() ({})",
+        checkout_repo.display(),
+        canonical_os_temp.display()
+    );
 
     // Pre-create sensitive `auth.json` inside `agent_dir` and use `Cargo.toml` outside `temp_dir`
     // to prove both sensitive denylist and allowed_attachment_roots enforcement.
@@ -2553,7 +2607,21 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
     let outside_root_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
 
     let provider = MockOpenAiServer::start(vec![
-        // Owner wake: enter workspace `checkout` (`read_only`), then send workspace file via `outbox_send` -> succeeds!
+        // Turn 1 (BEFORE `workspace_enter`): sending `checkout_repo/src/lib.rs` MUST be rejected
+        // because `checkout_repo` is outside `std::env::temp_dir()`, `home_dir`, and `daemon/attachments`!
+        ScriptedTurn::ToolCalls(vec![(
+            "send-before-enter",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "body": "Trying to attach checkout file before workspace_enter",
+                "attachments": [{
+                    "name": "lib.rs",
+                    "path": report_path.to_string_lossy()
+                }]
+            }),
+        )]),
+        // Turn 2: enter workspace `checkout` (`read_only`), dynamically expanding `allowed_attachment_roots`!
         ScriptedTurn::ToolCalls(vec![(
             "enter-1",
             "workspace_enter",
@@ -2562,6 +2630,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
                 "mode": "read_only"
             }),
         )]),
+        // Turn 3 (AFTER `workspace_enter`, same turn): sending `checkout_repo/src/lib.rs` MUST NOW SUCCEED!
         ScriptedTurn::ToolCalls(vec![(
             "send-ws-file",
             "outbox_send",
@@ -2689,9 +2758,19 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
         Some("om_att_owner")
     );
 
-    // Sensitive `auth.json` and outside-root `Cargo.toml` must both have been rejected.
+    // Pre-workspace_enter attempt, sensitive `auth.json`, and outside-root `Cargo.toml` must all be rejected.
     let reqs = provider.captured_requests();
-    let sensitive_tool_res = reqs[3]["messages"]
+    let before_enter_tool_res = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        before_enter_tool_res.contains("outside allowed attachment roots"),
+        "workspace file must be denied BEFORE workspace_enter, got: {before_enter_tool_res}"
+    );
+    let sensitive_tool_res = reqs[4]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -2701,7 +2780,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
         sensitive_tool_res.contains("denied sensitive path"),
         "auth.json must be denied by sensitive-path denylist, got: {sensitive_tool_res}"
     );
-    let outside_tool_res = reqs[4]["messages"]
+    let outside_tool_res = reqs[5]["messages"]
         .as_array()
         .unwrap()
         .last()

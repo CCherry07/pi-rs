@@ -17,7 +17,7 @@ use pi_plugin::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::ipc::{
@@ -402,21 +402,23 @@ impl BoundDaemonEngine {
             daemon_dir,
         } = self;
 
-        // Subscribe to live events BEFORE wiring the host sink so initial `RunStarted` frames
-        // cannot be missed by the throttled channel live-progress bridge.
-        let progress_live_rx = state.live_events_tx.subscribe();
+        // Tap a lossless unbounded channel BEFORE wiring the host sink so initial `RunStarted`
+        // and terminal `ApprovalRequested` / `RunFinished` frames can never be dropped by
+        // broadcast lag while the progress bridge awaits external channel HTTP requests.
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel::<DaemonLiveEvent>();
         let (bridge_stop_handle, bridge_stop_signal) = AbortHandle::new();
         let _bridge_stop_guard = AbortOnDrop(bridge_stop_handle.clone());
         let progress_bridge_task = tokio::spawn(run_live_progress_bridge(
             Arc::clone(&state),
-            progress_live_rx,
+            progress_rx,
             bridge_stop_signal,
         ));
 
-        // Wire live session events from the host into our broadcast hub for `SubscribeSession`
-        // and the live-progress bridge.
+        // Wire live session events from the host into both the lossless progress bridge and
+        // our broadcast hub for `SubscribeSession`.
         let tx_for_host = state.live_events_tx.clone();
         state.host.set_live_event_sink(Some(Arc::new(move |event| {
+            let _ = progress_tx.send(event.clone());
             let _ = tx_for_host.send(event);
         })));
 
@@ -1129,7 +1131,8 @@ fn resolve_approval_silently(
 
 const MAX_ASSISTANT_PREVIEW_CHARS: usize = 16_000;
 const MAX_RECENT_TOOL_CARDS: usize = 6;
-const BRIDGE_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_PROGRESS_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_PROGRESS_CALL_TIMEOUT: Duration = Duration::from_millis(100);
 
 struct AbortOnDrop(AbortHandle);
 
@@ -1193,12 +1196,14 @@ impl TrackedRunProgress {
             return;
         }
         self.assistant_preview.push_str(text);
-        let char_count = self.assistant_preview.chars().count();
-        if char_count > MAX_ASSISTANT_PREVIEW_CHARS {
-            let skip = char_count - MAX_ASSISTANT_PREVIEW_CHARS;
-            if let Some((byte_idx, _)) = self.assistant_preview.char_indices().nth(skip) {
-                let tail = self.assistant_preview[byte_idx..].to_owned();
-                self.assistant_preview = format!("…{tail}");
+        if self.assistant_preview.len() > MAX_ASSISTANT_PREVIEW_CHARS {
+            let char_count = self.assistant_preview.chars().count();
+            if char_count > MAX_ASSISTANT_PREVIEW_CHARS {
+                let skip = char_count - MAX_ASSISTANT_PREVIEW_CHARS;
+                if let Some((byte_idx, _)) = self.assistant_preview.char_indices().nth(skip) {
+                    let tail = self.assistant_preview[byte_idx..].to_owned();
+                    self.assistant_preview = format!("…{tail}");
+                }
             }
         }
     }
@@ -1224,7 +1229,7 @@ impl TrackedRunProgress {
 
 async fn run_live_progress_bridge(
     state: Arc<EngineSharedState>,
-    mut live_rx: broadcast::Receiver<DaemonLiveEvent>,
+    mut live_rx: mpsc::UnboundedReceiver<DaemonLiveEvent>,
     bridge_stop_signal: AbortSignal,
 ) {
     let mut active_runs: HashMap<String, TrackedRunProgress> = HashMap::new();
@@ -1242,46 +1247,33 @@ async fn run_live_progress_bridge(
             }
             recv = live_rx.recv() => {
                 match recv {
-                    Ok(event) => {
-                        handle_live_progress_event(
-                            &state,
-                            &mut active_runs,
-                            event,
-                            bridge_stop_signal.child(),
-                        )
-                        .await;
+                    Some(event) => {
+                        handle_live_progress_event(&state, &mut active_runs, event).await;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    None => break,
                 }
             }
             _ = throttle_interval.tick() => {
-                flush_dirty_runs(&state, &mut active_runs, bridge_stop_signal.child()).await;
+                flush_dirty_runs(&state, &mut active_runs, &bridge_stop_signal).await;
             }
         }
     }
 
-    // Drain any events already queued before stop so terminal transitions aren't dropped.
+    // Drain every remaining queued event losslessly so terminal transitions aren't dropped.
     while let Ok(event) = live_rx.try_recv() {
-        let (_handle, signal) = AbortHandle::new();
-        let _ = tokio::time::timeout(
-            BRIDGE_SHUTDOWN_FLUSH_TIMEOUT,
-            handle_live_progress_event(&state, &mut active_runs, event, signal),
-        )
-        .await;
+        handle_live_progress_event(&state, &mut active_runs, event).await;
     }
 
-    // Ensure no active run is left open on shutdown (closing any streaming progress cards).
+    // Close any still-open non-terminal runs on shutdown without clobbering already-flushed
+    // `AwaitingApproval` cards.
     for (_, mut run) in active_runs.drain() {
+        if run.stage == RunProgressStage::AwaitingApproval && !run.dirty {
+            continue;
+        }
         run.stage = RunProgressStage::Interrupted;
         run.headline = Some("Interrupted".to_owned());
         run.interrupt_action_id = None;
-        let (_handle, signal) = AbortHandle::new();
-        let _ = tokio::time::timeout(
-            BRIDGE_SHUTDOWN_FLUSH_TIMEOUT,
-            flush_run_progress(&state, &mut run, signal),
-        )
-        .await;
+        flush_terminal_progress(&state, &mut run).await;
     }
 }
 
@@ -1289,7 +1281,6 @@ async fn handle_live_progress_event(
     state: &EngineSharedState,
     active_runs: &mut HashMap<String, TrackedRunProgress>,
     event: DaemonLiveEvent,
-    signal: AbortSignal,
 ) {
     match event {
         DaemonLiveEvent::RunStarted {
@@ -1303,6 +1294,15 @@ async fn handle_live_progress_event(
                 return;
             };
             let run_id = claim_id.unwrap_or_else(|| session_id.clone());
+            if let Some(mut previous) = active_runs.remove(&session_id)
+                && previous.target.run_id != run_id
+                && !(previous.stage == RunProgressStage::AwaitingApproval && !previous.dirty)
+            {
+                previous.stage = RunProgressStage::Interrupted;
+                previous.headline = Some("Interrupted".to_owned());
+                previous.interrupt_action_id = None;
+                flush_terminal_progress(state, &mut previous).await;
+            }
             active_runs.insert(
                 session_id.clone(),
                 TrackedRunProgress::new(&session_id, target_thread, run_id, reply_to_message_id),
@@ -1442,7 +1442,7 @@ async fn handle_live_progress_event(
             run.headline = Some(format!("Awaiting approval: {}", approval.summary));
             run.interrupt_action_id = None;
             run.dirty = true;
-            flush_run_progress(state, run, signal).await;
+            flush_terminal_progress(state, run).await;
         }
         DaemonLiveEvent::ApprovalResolved { .. } => {}
         DaemonLiveEvent::RunFinished {
@@ -1473,7 +1473,7 @@ async fn handle_live_progress_event(
                 run.headline = Some("Completed".to_owned());
             }
             run.interrupt_action_id = None;
-            flush_run_progress(state, &mut run, signal).await;
+            flush_terminal_progress(state, &mut run).await;
         }
     }
 }
@@ -1494,19 +1494,30 @@ fn ensure_tracked_run<'a>(
     active_runs.get_mut(session_id)
 }
 
+fn progress_call_timeout(state: &EngineSharedState) -> Duration {
+    state
+        .options
+        .channel_drain_timeout
+        .min(MAX_PROGRESS_CALL_TIMEOUT)
+        .max(MIN_PROGRESS_CALL_TIMEOUT)
+}
+
 async fn flush_dirty_runs(
     state: &EngineSharedState,
     active_runs: &mut HashMap<String, TrackedRunProgress>,
-    signal: AbortSignal,
+    bridge_stop_signal: &AbortSignal,
 ) {
     for run in active_runs.values_mut() {
+        if bridge_stop_signal.is_aborted() {
+            break;
+        }
         if run.dirty {
-            flush_run_progress(state, run, signal.child()).await;
+            flush_non_terminal_progress(state, run, bridge_stop_signal.child()).await;
         }
     }
 }
 
-async fn flush_run_progress(
+async fn flush_non_terminal_progress(
     state: &EngineSharedState,
     run: &mut TrackedRunProgress,
     signal: AbortSignal,
@@ -1520,10 +1531,40 @@ async fn flush_run_progress(
         return;
     }
     let view = run.to_view();
-    let _ = state
+    let _ = tokio::time::timeout(
+        progress_call_timeout(state),
+        state
+            .channel_driver
+            .update_live_progress(&run.target, &view, signal),
+    )
+    .await;
+}
+
+/// Flushes a terminal stage (`AwaitingApproval`, `Completed`, `Failed`, `Interrupted`) using
+/// an independent fresh [`AbortHandle`] + bounded timeout so daemon shutdown cannot cancel an
+/// already-started terminal close mid-flight.
+async fn flush_terminal_progress(state: &EngineSharedState, run: &mut TrackedRunProgress) {
+    run.dirty = false;
+    let supports_live_progress = state
         .channel_driver
-        .update_live_progress(&run.target, &view, signal)
-        .await;
+        .capabilities(&run.target.thread.channel_id)
+        .is_some_and(|caps| caps.live_progress);
+    if !supports_live_progress {
+        return;
+    }
+    let view = run.to_view();
+    let (call_abort, call_signal) = AbortHandle::new();
+    if tokio::time::timeout(
+        progress_call_timeout(state),
+        state
+            .channel_driver
+            .update_live_progress(&run.target, &view, call_signal),
+    )
+    .await
+    .is_err()
+    {
+        call_abort.abort();
+    }
 }
 
 fn is_interrupt_error(err: &str) -> bool {

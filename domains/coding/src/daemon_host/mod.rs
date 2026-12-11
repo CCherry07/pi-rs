@@ -1408,6 +1408,11 @@ impl CodingDaemonSessionRunner {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
+        let attachments_staging_root = self
+            .base_config
+            .agent_dir
+            .join("daemon")
+            .join("attachments");
         let mut run_ctx = RunOutboxContext::from_claim(claim).with_now_ms(now_ms);
         let mut prompt_sections = Vec::new();
         let mut inbound_images: Vec<ImageContent> = Vec::new();
@@ -1451,8 +1456,12 @@ impl CodingDaemonSessionRunner {
                     prompt_sections.push(resume_prompt_for_approval_resolution(&resolution));
                 }
                 _ => {
-                    let (rendered, mut images) =
-                        render_inbound_envelope(envelope, is_guest_oncall_claim).await;
+                    let (rendered, mut images) = render_inbound_envelope(
+                        envelope,
+                        is_guest_oncall_claim,
+                        &attachments_staging_root,
+                    )
+                    .await;
                     prompt_sections.push(rendered);
                     inbound_images.append(&mut images);
                 }
@@ -1502,7 +1511,7 @@ impl CodingDaemonSessionRunner {
             )
             .await?;
 
-        if cached.is_guest_oncall {
+        if cached.is_guest_oncall || target_access_profile.is_guest_oncall() {
             run_ctx = run_ctx.with_allowed_attachment_roots(Vec::new());
         } else {
             run_ctx = run_ctx
@@ -2191,6 +2200,7 @@ const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
 async fn render_inbound_envelope(
     envelope: &InboundEnvelope,
     is_guest_oncall: bool,
+    attachments_staging_root: &Path,
 ) -> (String, Vec<ImageContent>) {
     match &envelope.kind {
         InboundKind::Prompt {
@@ -2200,7 +2210,13 @@ async fn render_inbound_envelope(
             ..
         } => {
             let mut out = text.clone();
-            let images = process_prompt_attachments(&mut out, attachments, is_guest_oncall).await;
+            let images = process_prompt_attachments(
+                &mut out,
+                attachments,
+                is_guest_oncall,
+                attachments_staging_root,
+            )
+            .await;
             if let Some(ws) = workspace_hint
                 .as_deref()
                 .map(str::trim)
@@ -2309,13 +2325,15 @@ async fn process_prompt_attachments(
     out: &mut String,
     attachments: &[InboundAttachment],
     is_guest_oncall: bool,
+    attachments_staging_root: &Path,
 ) -> Vec<ImageContent> {
     if attachments.is_empty() {
         return Vec::new();
     }
     let attachments_owned = attachments.to_vec();
+    let staging_root = attachments_staging_root.to_path_buf();
     let (images, image_notes, file_hints) = tokio::task::spawn_blocking(move || {
-        process_prompt_attachments_blocking(&attachments_owned, is_guest_oncall)
+        process_prompt_attachments_blocking(&attachments_owned, is_guest_oncall, &staging_root)
     })
     .await
     .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
@@ -2341,11 +2359,17 @@ async fn process_prompt_attachments(
 fn process_prompt_attachments_blocking(
     attachments: &[InboundAttachment],
     is_guest_oncall: bool,
+    attachments_staging_root: &Path,
 ) -> (Vec<ImageContent>, Vec<String>, Vec<String>) {
     let mut images = Vec::new();
     let mut image_notes = Vec::new();
     let mut file_hints = Vec::new();
     let policy = ImagePolicy::default();
+    let canonical_staging_root = if is_guest_oncall {
+        fs::canonicalize(attachments_staging_root).ok()
+    } else {
+        None
+    };
 
     for att in attachments {
         let declared_image = att
@@ -2354,18 +2378,40 @@ fn process_prompt_attachments_blocking(
             .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"));
 
         if let Some(local_path) = resolve_local_attachment_path(&att.uri_or_data) {
-            let meta = fs::metadata(&local_path).ok();
-            let is_readable_regular_file = meta.as_ref().is_some_and(|m| {
-                m.is_file() && m.len() > 0 && m.len() <= MAX_INBOUND_IMAGE_READ_BYTES
-            });
+            // For `GuestOncall`, fail closed unless the canonicalized path resides strictly inside
+            // canonicalized `<agent_dir>/daemon/attachments/` so a crafted payload or symlink can
+            // never read arbitrary host image files.
+            let allowed_read_path = if is_guest_oncall {
+                match (
+                    canonical_staging_root.as_ref(),
+                    fs::canonicalize(&local_path).ok(),
+                ) {
+                    (Some(staging_root), Some(canonical))
+                        if canonical.starts_with(staging_root) =>
+                    {
+                        Some(canonical)
+                    }
+                    _ => None,
+                }
+            } else {
+                Some(local_path)
+            };
 
-            let maybe_image_bytes = if is_readable_regular_file {
-                if declared_image {
-                    fs::read(&local_path).ok()
-                } else if att.mime_type.is_none() {
-                    fs::read(&local_path)
-                        .ok()
-                        .filter(|bytes| detect_mime_type(bytes).is_some())
+            let maybe_image_bytes = if let Some(ref read_path) = allowed_read_path {
+                let meta = fs::metadata(read_path).ok();
+                let is_readable_regular_file = meta.as_ref().is_some_and(|m| {
+                    m.is_file() && m.len() > 0 && m.len() <= MAX_INBOUND_IMAGE_READ_BYTES
+                });
+                if is_readable_regular_file {
+                    if declared_image {
+                        fs::read(read_path).ok()
+                    } else if att.mime_type.is_none() {
+                        fs::read(read_path)
+                            .ok()
+                            .filter(|bytes| detect_mime_type(bytes).is_some())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

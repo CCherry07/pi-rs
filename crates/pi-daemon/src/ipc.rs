@@ -2626,4 +2626,274 @@ mod tests {
         client.stop().await.unwrap();
         running.stop_and_join().await.unwrap();
     }
+
+    struct SlowTerminalChannelPlugin {
+        delay: Duration,
+        in_progress_notify: Arc<tokio::sync::Notify>,
+        updates: Arc<
+            Mutex<
+                Vec<(
+                    pi_plugin::channel::LiveProgressTarget,
+                    pi_plugin::channel::RunProgressView,
+                    bool,
+                )>,
+            >,
+        >,
+    }
+
+    #[pi_plugin::channel_plugin]
+    impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
+        type Options = ();
+
+        fn channel_id(&self) -> &str {
+            "slow-progress"
+        }
+
+        fn capabilities(&self) -> pi_plugin::channel::ChannelCapabilities {
+            pi_plugin::channel::ChannelCapabilities {
+                live_progress: true,
+                interactive_buttons: false,
+                thread_context: false,
+                attachments: false,
+            }
+        }
+
+        async fn deliver(
+            &self,
+            _item: pi_plugin::channel::OutboundDelivery,
+            _signal: pi_plugin::AbortSignal,
+        ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+        {
+            Ok(pi_plugin::channel::OutboundReceipt::default())
+        }
+
+        async fn update_live_progress(
+            &self,
+            target: &pi_plugin::channel::LiveProgressTarget,
+            snapshot: &pi_plugin::channel::RunProgressView,
+            signal: pi_plugin::AbortSignal,
+        ) -> Result<(), pi_plugin::channel::ChannelDeliveryError> {
+            self.in_progress_notify.notify_waiters();
+            tokio::time::sleep(self.delay).await;
+            let was_aborted = signal.is_aborted();
+            self.updates
+                .lock()
+                .unwrap()
+                .push((target.clone(), snapshot.clone(), was_aborted));
+            if was_aborted {
+                return Err(pi_plugin::channel::ChannelDeliveryError::Aborted);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_bridge_survives_burst_over_512_events_and_preserves_terminal_flushes_across_shutdown()
+     {
+        use pi_plugin::channel::RunProgressStage;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let in_progress_notify = Arc::new(tokio::sync::Notify::new());
+        let recorded_updates = Arc::new(Mutex::new(Vec::new()));
+        let slow_channel = Arc::new(SlowTerminalChannelPlugin {
+            delay: Duration::from_millis(60),
+            in_progress_notify: Arc::clone(&in_progress_notify),
+            updates: Arc::clone(&recorded_updates),
+        });
+        let driver = Arc::new(ChannelPluginDriver::new(vec![slow_channel]).unwrap());
+
+        let options = DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(20),
+            channel_drain_timeout: Duration::from_secs(2),
+            ..DaemonEngineOptions::default()
+        };
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let _ = client.status().await.expect("daemon ready");
+
+        // 1. Burst >512 events (700 TextDeltas) while slow channel is updating -> RunFinished MUST NOT be dropped.
+        let burst_thread = ThreadKey::new("slow-progress", "chat-burst");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-burst".to_owned(),
+            claim_id: Some("claim-burst".to_owned()),
+            thread: Some(burst_thread.clone()),
+            reply_to_message_id: Some("msg-burst".to_owned()),
+        });
+        for i in 0..700 {
+            host.emit(DaemonLiveEvent::TextDelta {
+                session_id: "sess-burst".to_owned(),
+                delta: format!("d{i} "),
+            });
+        }
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-burst".to_owned(),
+            claim_id: Some("claim-burst".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let done = recorded_updates.lock().unwrap().iter().any(|(t, v, ab)| {
+                t.run_id == "claim-burst" && v.stage == RunProgressStage::Completed && !ab
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "burst >512 events dropped terminal Completed flush: {:?}",
+                *recorded_updates.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 2. Displaced prior run on same session_id flushes Interrupted before replacement takes over.
+        let displaced_thread = ThreadKey::new("slow-progress", "chat-displaced");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-displaced".to_owned(),
+            claim_id: Some("claim-old".to_owned()),
+            thread: Some(displaced_thread.clone()),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-displaced".to_owned(),
+            claim_id: Some("claim-new".to_owned()),
+            thread: Some(displaced_thread.clone()),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-displaced".to_owned(),
+            claim_id: Some("claim-new".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (old_closed, new_closed) = {
+                let guard = recorded_updates.lock().unwrap();
+                let old_closed = guard.iter().any(|(t, v, ab)| {
+                    t.run_id == "claim-old" && v.stage == RunProgressStage::Interrupted && !ab
+                });
+                let new_closed = guard.iter().any(|(t, v, ab)| {
+                    t.run_id == "claim-new" && v.stage == RunProgressStage::Completed && !ab
+                });
+                (old_closed, new_closed)
+            };
+            if old_closed && new_closed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "displaced run must flush Interrupted before new run finishes: {:?}",
+                *recorded_updates.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3. ApprovalRequested already flushed AwaitingApproval MUST NOT be overwritten with Interrupted on shutdown.
+        let appr_thread = ThreadKey::new("slow-progress", "chat-appr-shutdown");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-appr-shutdown".to_owned(),
+            claim_id: Some("claim-appr-shutdown".to_owned()),
+            thread: Some(appr_thread.clone()),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::ApprovalRequested {
+            session_id: "sess-appr-shutdown".to_owned(),
+            approval: Box::new(PendingApproval {
+                approval_id: "appr-sd-1".to_owned(),
+                session_id: "sess-appr-shutdown".to_owned(),
+                run_id: "claim-appr-shutdown".to_owned(),
+                tool_call_id: "tc-sd-1".to_owned(),
+                tool_name: "bash".to_owned(),
+                canonical_args_json: r#"{"command":"rm -rf build"}"#.to_owned(),
+                canonical_args_hash: "hash-sd-1".to_owned(),
+                summary: "Clean build dir".to_owned(),
+                thread: Some(appr_thread.clone()),
+                workspace: None,
+                status: crate::ApprovalStatus::Pending,
+                created_at_ms: 1_000,
+                expires_at_ms: 100_000,
+                resolved_at_ms: None,
+                resolved_by: None,
+                resolution_note: None,
+            }),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let flushed = recorded_updates.lock().unwrap().iter().any(|(t, v, ab)| {
+                t.run_id == "claim-appr-shutdown"
+                    && v.stage == RunProgressStage::AwaitingApproval
+                    && !ab
+            });
+            if flushed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for AwaitingApproval flush"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 4. In-flight terminal RunFinished flush MUST NOT be aborted when daemon shuts down concurrently!
+        let inflight_thread = ThreadKey::new("slow-progress", "chat-inflight-shutdown");
+        let entered = in_progress_notify.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-inflight-shutdown".to_owned(),
+            claim_id: Some("claim-inflight-shutdown".to_owned()),
+            thread: Some(inflight_thread),
+            reply_to_message_id: Some("msg-inflight".to_owned()),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-inflight-shutdown".to_owned(),
+            claim_id: Some("claim-inflight-shutdown".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+        // Wait until `update_live_progress` is actively sleeping mid-call, then immediately trigger shutdown.
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("terminal flush entered update_live_progress");
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+
+        let all = recorded_updates.lock().unwrap();
+        let inflight_terminal: Vec<_> = all
+            .iter()
+            .filter(|(t, _, _)| t.run_id == "claim-inflight-shutdown")
+            .collect();
+        assert!(
+            inflight_terminal
+                .iter()
+                .any(|(_, v, aborted)| v.stage == RunProgressStage::Completed && !aborted),
+            "in-flight terminal flush must finish without being cancelled on shutdown: {inflight_terminal:?}"
+        );
+
+        let appr_stages: Vec<_> = all
+            .iter()
+            .filter(|(t, _, _)| t.run_id == "claim-appr-shutdown")
+            .map(|(_, v, _)| v.stage)
+            .collect();
+        assert_eq!(
+            appr_stages.last().copied(),
+            Some(RunProgressStage::AwaitingApproval),
+            "shutdown must not overwrite already-flushed AwaitingApproval with Interrupted: {appr_stages:?}"
+        );
+    }
 }

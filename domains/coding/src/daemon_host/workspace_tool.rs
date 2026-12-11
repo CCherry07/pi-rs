@@ -209,7 +209,12 @@ impl DaemonSessionState {
     /// (`[active_workspace_roots..., <agent_dir>/daemon/attachments, std::env::temp_dir()]`),
     /// or an empty list for `GuestOncall` sessions.
     pub(crate) fn allowed_attachment_roots(&self) -> Vec<PathBuf> {
-        if self.is_guest_oncall {
+        let profile_is_guest = self
+            .access_profile
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_guest_oncall();
+        if self.is_guest_oncall || profile_is_guest {
             return Vec::new();
         }
         let ws_state = self
@@ -241,7 +246,7 @@ impl DaemonSessionState {
     /// `agent_dir`, and `now_ms` across warm cached wakes and mid-turn promotions.
     pub(crate) fn effective_run_context(&self) -> Option<RunOutboxContext> {
         let mut ctx = self.current_run_context()?;
-        if self.is_guest_oncall {
+        if self.is_guest_oncall || ctx.access_profile().is_guest_oncall() {
             ctx = ctx.with_allowed_attachment_roots(Vec::new());
         } else {
             if let Some(active_ws) = self.active_workspace_name() {
@@ -903,6 +908,23 @@ mod tests {
         assert!(
             guest_ctx.allowed_attachment_roots().is_empty(),
             "guest oncall allowed_attachment_roots must remain empty"
+        );
+
+        // Even on a cached owner state, a GuestOncall RunOutboxContext must fail closed with empty roots.
+        owner_state.set_run_context(
+            Some(
+                RunOutboxContext::conversational(pi_plugin::channel::ThreadKey::new(
+                    "local-webhook",
+                    "group-mixed",
+                ))
+                .with_access_profile(AccessProfile::guest_oncall("ws")),
+            ),
+            0,
+        );
+        let mixed_guest_ctx = owner_state.effective_run_context().unwrap();
+        assert!(
+            mixed_guest_ctx.allowed_attachment_roots().is_empty(),
+            "GuestOncall run context on cached owner state must fail closed with empty roots"
         );
     }
 }
