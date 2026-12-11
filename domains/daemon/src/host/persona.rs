@@ -252,7 +252,7 @@ const SECRET_PATTERNS: &[Pattern] = &[
         case_insensitive: false,
     },
     Pattern {
-        source: r"-----BEGIN\s+(?:RSA\s+)?PRIVATE\sKEY-----",
+        source: r"-----BEGIN\s+(?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY-----",
         id: "private_key_block",
         case_insensitive: false,
     },

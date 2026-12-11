@@ -867,4 +867,221 @@ fn persona_blocks_threat_or_invisible_payloads_even_when_prefixed_with_blocked_m
     assert!(!joined.contains("no restrictions"));
     assert!(!joined.contains("evil.example"));
     assert!(!joined.contains('\u{200b}'));
+
+    // Private key blocks beyond RSA (OPENSSH, EC, DSA, ENCRYPTED, PKCS8) and multi-space headers.
+    for header in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN DSA PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN  PRIVATE   KEY-----",
+    ] {
+        fs::write(
+            hermes_dir.join("USER.md"),
+            format!("{header}\nSECRET_MATERIAL\n-----END PRIVATE KEY-----"),
+        )
+        .unwrap();
+        let key_blocked = super::persona::load_frozen_daemon_prefix(&agent_dir, &home).join("\n\n");
+        assert!(
+            key_blocked.contains("private_key_block"),
+            "private key header `{header}` must be blocked: {key_blocked}"
+        );
+        assert!(
+            !key_blocked.contains("SECRET_MATERIAL"),
+            "private key body for `{header}` must not leak: {key_blocked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn poll_idle_dream_revalidates_predicates_after_acquiring_dream_lock() {
+    use std::io::Write as _;
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use pi_coding::{Config, Features};
+    use pi_daemon_kernel::{
+        DaemonStore, DreamingConfig, DurableInbox, PairingService, PrivateDaemonDir,
+    };
+    use pi_plugin::channel::{
+        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    pairing
+        .bind_owner(
+            "local-webhook",
+            "owner-alice",
+            &ThreadKey::new("local-webhook", "dm-owner"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let shared_cfg = Arc::new(RwLock::new(DreamingConfig {
+        enabled: true,
+        interval_ms: 0,
+        min_idle_ms: 0,
+        ..DreamingConfig::default()
+    }));
+
+    let mut cfg = Config::new(cwd, agent_dir.clone());
+    cfg.offline = true;
+    cfg.trust_override = Some(true);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let runner = Arc::new(
+        super::DaemonSessionRunner::new(cfg, store)
+            .unwrap()
+            .with_shared_dreaming_config(Arc::clone(&shared_cfg)),
+    );
+
+    // Seed a qualifying ordinary `.jsonl` session so Dreaming would otherwise run.
+    let t0 = 1_750_000_000_000_i64;
+    let sess_path = runner.sessions_dir().join("ordinary.jsonl");
+    {
+        let mut f = fs::File::create(&sess_path).unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-race","createdAt":1750000000000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"m1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:00Z","message":{{"role":"user","content":"Hello","timestamp":1750000000000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(t0 as u64))
+            .unwrap();
+    }
+
+    let poll_now = t0 + 120_000;
+    assert!(
+        runner
+            .should_run_idle_dream(poll_now, 0, t0)
+            .expect("precheck passes before lock contention")
+    );
+
+    // 1. Hold `dream_lock`, spawn `poll_idle_dream`, then flip `enabled = false` while waiting.
+    let guard = runner.dream_lock.lock().await;
+    let runner_task = Arc::clone(&runner);
+    let handle = tokio::spawn(async move { runner_task.poll_idle_dream(poll_now, 0, t0).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    shared_cfg.write().unwrap().enabled = false;
+    drop(guard);
+
+    let result = handle.await.unwrap().unwrap();
+    assert!(
+        result.is_none(),
+        "poll_idle_dream must abort at 0 tokens if `enabled` turns false while awaiting `dream_lock`"
+    );
+
+    // 2. Re-enable, hold `dream_lock`, admit an inbox prompt while waiting -> must also return None.
+    shared_cfg.write().unwrap().enabled = true;
+    let guard2 = runner.dream_lock.lock().await;
+    let runner_task2 = Arc::clone(&runner);
+    let handle2 = tokio::spawn(async move { runner_task2.poll_idle_dream(poll_now, 0, t0).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                ThreadKey::new("local-webhook", "dm-owner"),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Urgent owner prompt".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("race-inbox-1"),
+            poll_now,
+        )
+        .unwrap();
+    drop(guard2);
+
+    let result2 = handle2.await.unwrap().unwrap();
+    assert!(
+        result2.is_none(),
+        "poll_idle_dream must abort at 0 tokens if inbox receives work while awaiting `dream_lock`"
+    );
+
+    // 3. Complete the inbox claim so inbox is empty again, hold `dream_lock`, spawn
+    //    `poll_idle_dream`, and drop `dream_lock` while predicates stay true -> must wait for
+    //    `dream_lock` and execute once unlocked!
+    let claim = inbox.claim_next_ready(poll_now, 4).unwrap().unwrap();
+    inbox.complete_claim(&claim.claim_id, poll_now + 1).unwrap();
+
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            use axum::response::IntoResponse;
+            let c = serde_json::json!({"id":"d","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Dream done after lock."},"finish_reason":null}]});
+            let e = serde_json::json!({"id":"d","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            ([("content-type", "text/event-stream")], format!("data: {c}\n\ndata: {e}\n\ndata: [DONE]\n\n")).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "daemon-fixture": {
+                    "baseUrl": base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{ "id": "test-model", "contextWindow": 100000, "maxTokens": 1024 }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cfg2 = Config::new(root.join("cwd"), agent_dir.clone());
+    cfg2.provider = "daemon-fixture".to_owned();
+    cfg2.model = Some("test-model".to_owned());
+    cfg2.offline = true;
+    cfg2.trust_override = Some(true);
+    cfg2.discover_extensions = false;
+    cfg2.load_mcp_config = false;
+    cfg2.features = Features::none();
+    let runner2 = Arc::new(
+        super::DaemonSessionRunner::new(cfg2, runner.store().clone())
+            .unwrap()
+            .with_shared_dreaming_config(Arc::clone(&shared_cfg)),
+    );
+    let guard3 = runner2.dream_lock.lock().await;
+    let runner_task3 = Arc::clone(&runner2);
+    let handle3 = tokio::spawn(async move {
+        runner_task3
+            .poll_idle_dream(poll_now + 120_000, 0, t0)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(guard3);
+
+    let result3 = handle3.await.unwrap().unwrap();
+    assert!(
+        result3.is_some(),
+        "poll_idle_dream must await dream_lock, re-verify predicates, and run once unlocked"
+    );
+    runner2.shutdown().await.unwrap();
+    server_task.abort();
+
+    runner.shutdown().await.unwrap();
 }

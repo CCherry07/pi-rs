@@ -42,18 +42,32 @@ impl DaemonSessionRunner {
             .poll_automatic_due(now_ms, 0, last_ordinary_activity_ms)
     }
 
-    /// Runs an automatic idle Dreaming check and executes a single maintenance turn only if due.
+    /// Runs an automatic idle Dreaming check under `dream_lock`, re-verifying all automatic
+    /// idle predicates (`enabled`, `active_runs == 0`, `active_ordinary_claims == 0`, inbox empty,
+    /// `cooldown_until_ms`, `interval_ms`, `min_idle_ms`) before launching a maintenance turn.
     pub async fn poll_idle_dream(
         &self,
         now_ms: i64,
         active_runs: usize,
         last_ordinary_activity_ms: i64,
     ) -> Result<Option<DaemonDreamReport>, DaemonError> {
-        if self.should_run_idle_dream(now_ms, active_runs, last_ordinary_activity_ms)? {
-            self.run_dream(false, now_ms).await.map(Some)
-        } else {
-            Ok(None)
+        if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
+            return Ok(None);
         }
+        let dream_guard = self.dream_lock.lock().await;
+        if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
+            return Ok(None);
+        }
+        if !self.dreaming_scheduler.poll_automatic_due(
+            now_ms,
+            active_runs,
+            last_ordinary_activity_ms,
+        )? {
+            return Ok(None);
+        }
+        self.run_dream_locked(false, now_ms, &dream_guard)
+            .await
+            .map(Some)
     }
 
     /// Executes a serialized single-turn Dreaming memory consolidation pass on a fresh
@@ -68,7 +82,16 @@ impl DaemonSessionRunner {
         force: bool,
         now_ms: i64,
     ) -> Result<DaemonDreamReport, DaemonError> {
-        let _dream_guard = self.dream_lock.lock().await;
+        let dream_guard = self.dream_lock.lock().await;
+        self.run_dream_locked(force, now_ms, &dream_guard).await
+    }
+
+    async fn run_dream_locked(
+        &self,
+        force: bool,
+        now_ms: i64,
+        _dream_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<DaemonDreamReport, DaemonError> {
         let cfg = self.dreaming_config();
         let state = self.dreaming_scheduler.load_state()?;
 
@@ -88,18 +111,13 @@ impl DaemonSessionRunner {
             });
         }
 
-        let pruned_checkpoints = self.dreaming_scheduler.prune_stale_checkpoints(now_ms)?;
         let (reviewed_sessions, target_reviewed_mtime_ms, excerpt) = match delta {
             Some(found) => (found.session_count, found.max_mtime_ms, Some(found.excerpt)),
             None => (0, state.last_reviewed_mtime_ms, None),
         };
 
-        let prompt = build_dreaming_prompt(
-            &self.home_memory,
-            reviewed_sessions,
-            pruned_checkpoints,
-            excerpt.as_deref(),
-        );
+        let prompt =
+            build_dreaming_prompt(&self.home_memory, reviewed_sessions, excerpt.as_deref());
 
         let dream_thread = dream_thread_key();
         self.remove_previous_dream_files(&dream_thread)?;
@@ -184,7 +202,7 @@ impl DaemonSessionRunner {
                     status: DreamOutcomeStatus::Failed,
                     session_id: None,
                     reviewed_sessions,
-                    pruned_checkpoints,
+                    pruned_checkpoints: 0,
                     summary: Some(err_msg),
                     state: next_state,
                 });
@@ -211,7 +229,7 @@ impl DaemonSessionRunner {
                     status: DreamOutcomeStatus::Failed,
                     session_id: Some(session_id),
                     reviewed_sessions,
-                    pruned_checkpoints,
+                    pruned_checkpoints: 0,
                     summary: Some(err_msg),
                     state: next_state,
                 });
@@ -224,7 +242,7 @@ impl DaemonSessionRunner {
                 status: DreamOutcomeStatus::SkippedBudget,
                 session_id: Some(session_id),
                 reviewed_sessions,
-                pruned_checkpoints,
+                pruned_checkpoints: 0,
                 summary: Some(budget_reason),
                 state: next_state,
             });
@@ -240,12 +258,13 @@ impl DaemonSessionRunner {
                 status: DreamOutcomeStatus::Failed,
                 session_id: Some(session_id),
                 reviewed_sessions,
-                pruned_checkpoints,
+                pruned_checkpoints: 0,
                 summary: Some(failure_reason),
                 state: next_state,
             });
         }
 
+        let pruned_checkpoints = self.dreaming_scheduler.prune_stale_checkpoints(now_ms)?;
         let summary = extract_assistant_text(&outcome, false);
         let next_state = self.dreaming_scheduler.record_completed(
             now_ms,
@@ -304,7 +323,6 @@ fn remove_regular_file_or_reject_symlink(path: &Path, label: &str) -> Result<(),
 fn build_dreaming_prompt(
     home_memory: &DaemonHomeMemory,
     reviewed_sessions: usize,
-    pruned_checkpoints: usize,
     excerpt: Option<&str>,
 ) -> String {
     let index_path = home_memory.index_path();
@@ -323,11 +341,10 @@ fn build_dreaming_prompt(
          3. Update existing topic notes in place instead of appending raw chronological logs; remove or correct superseded facts.\n\
          4. Keep `{}` concise (<= 4 KB, one line per topic note pointing to `notes/<topic>.md`).\n\
          5. Do NOT modify `instructions.md`.\n\
-         6. Finish silently without calling `outbox_send`.\n\
+         6. Finish silently with a concise maintenance summary without attempting external notifications.\n\
          \n\
          Deterministic pre-pass summary:\n\
-         - Incremental sessions included: {reviewed_sessions}\n\
-         - Stale checkpoints pruned (>7d without active pending approval): {pruned_checkpoints}",
+         - Incremental sessions included: {reviewed_sessions}",
         index_path.display(),
         notes_dir.display(),
         index_path.display(),

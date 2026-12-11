@@ -306,7 +306,13 @@ impl DreamingScheduler {
             *last_scan = Some(now_ms);
         }
 
-        has_incremental_transcripts(&self.sessions_dir, state.last_reviewed_mtime_ms)
+        let found = has_incremental_transcripts(&self.sessions_dir, state.last_reviewed_mtime_ms)?;
+        if found {
+            // Do not leave the scan throttle latched when work is found so an immediate
+            // follow-up `poll_idle_dream` under `dream_lock` can re-verify preconditions.
+            self.reset_scan_throttle();
+        }
+        Ok(found)
     }
 
     /// Records a successfully completed Dreaming run and clears the in-memory scan throttle.
@@ -334,15 +340,16 @@ impl DreamingScheduler {
         Ok(next)
     }
 
-    /// Records a budget-exhausted Dreaming abort, setting `cooldown_until_ms = now_ms + interval_ms`
+    /// Records a budget-exhausted Dreaming abort, setting
+    /// `cooldown_until_ms = now_ms + interval_ms.max(DREAMING_SCAN_THROTTLE_MS)`
     /// while preserving `last_dream_at_ms` and `last_reviewed_mtime_ms`.
     pub fn record_skipped_budget(&self, now_ms: i64) -> Result<DreamingState, DaemonError> {
-        let interval_ms = self.config().interval_ms.max(0);
+        let cooldown_ms = self.config().interval_ms.max(DREAMING_SCAN_THROTTLE_MS);
         let next = self.store.with_immediate_tx(|tx| {
             let current = load_dreaming_state_in_conn(tx)?;
             let updated = DreamingState {
                 last_dream_at_ms: current.last_dream_at_ms,
-                cooldown_until_ms: now_ms.saturating_add(interval_ms),
+                cooldown_until_ms: now_ms.saturating_add(cooldown_ms),
                 last_dream_session_id: current.last_dream_session_id,
                 last_reviewed_mtime_ms: current.last_reviewed_mtime_ms,
                 last_status: DreamOutcomeStatus::SkippedBudget.as_str().to_owned(),
@@ -404,7 +411,7 @@ impl DreamingScheduler {
                                      AND (pa.workspace IS NULL OR pa.workspace = 'global')
                                  )
                                  OR (
-                                     (task_checkpoints.workspace IS NOT NULL OR task_checkpoints.scope_key != 'global')
+                                     (task_checkpoints.workspace IS NOT NULL AND task_checkpoints.scope_key != 'global')
                                      AND (
                                          pa.workspace = task_checkpoints.workspace
                                          OR pa.workspace = task_checkpoints.scope_key

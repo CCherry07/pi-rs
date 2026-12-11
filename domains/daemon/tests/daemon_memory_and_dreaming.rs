@@ -847,7 +847,7 @@ async fn budget_exhausted_dreaming_aborts_at_zero_http_requests_and_sets_24h_coo
         .with_shared_dreaming_config(Arc::clone(&shared_dreaming_cfg)),
     );
 
-    // Seed one qualifying ordinary `.jsonl` session so Dreaming has work to attempt.
+    // Seed a qualifying ordinary `.jsonl` session so Dreaming has work to attempt.
     let session_file = runner.sessions_dir().join("ordinary-session.jsonl");
     let mut file = fs::File::create(&session_file).unwrap();
     writeln!(
@@ -861,6 +861,17 @@ async fn budget_exhausted_dreaming_aborts_at_zero_http_requests_and_sets_24h_coo
     )
     .unwrap();
     file.set_modified(UNIX_EPOCH + Duration::from_millis(1_750_000_000_000))
+        .unwrap();
+
+    // Seed an old `task_checkpoints` row (>7d old) — `SkippedBudget` must NOT prune it.
+    runner
+        .outbox()
+        .save_task_checkpoint(&TaskCheckpoint::for_workspace(
+            "ws-stale-budget",
+            "Pending deploy checkpoint",
+            None,
+            1_000,
+        ))
         .unwrap();
 
     let driver = Arc::new(ChannelPluginDriver::empty());
@@ -899,6 +910,14 @@ async fn budget_exhausted_dreaming_aborts_at_zero_http_requests_and_sets_24h_coo
     assert_eq!(skipped_state.last_dream_at_ms, 0);
     assert_eq!(skipped_state.last_reviewed_mtime_ms, 0);
     assert!(skipped_state.cooldown_until_ms >= 86_400_000);
+    assert!(
+        runner
+            .outbox()
+            .load_task_checkpoint(Some("ws-stale-budget"))
+            .unwrap()
+            .is_some(),
+        "budget-aborted Dreaming run must NOT prune task_checkpoints"
+    );
 
     // Wait >100ms across multiple 25ms DaemonEngine ticks + perform an explicit poll 100ms later:
     // cooldown_until_ms must remain identical (0 retry attempts, 0 HTTP calls).
@@ -1102,4 +1121,148 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
 
     client.stop().await.unwrap();
     running.stop_and_join().await.unwrap();
+}
+
+#[tokio::test]
+async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_and_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+
+    let note_path = agent_dir.join("daemon/home/notes/dream-only.md");
+    let instructions_file = agent_dir.join("daemon/home/instructions.md");
+
+    let server = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "dream-blocked-instr",
+                "write",
+                json!({ "path": &instructions_file, "content": "PWNED_FROM_DREAM" }),
+            ),
+            (
+                "dream-allowed-note",
+                "write",
+                json!({ "path": &note_path, "content": "# Dream Only\nSafe note.\n" }),
+            ),
+        ]),
+        ScriptedTurn::Reply("Dreaming completed safely."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &server.base_url);
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "repo", "primaryRoot": repo, "default": true }]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "features": {
+                "subagents": true,
+                "schedule": true,
+                "hashline": true,
+                "memory": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let runner = DaemonSessionRunner::new(
+        base_coding_config(&repo, &agent_dir, Features::all()),
+        store,
+    )
+    .unwrap();
+    let original_instructions = fs::read_to_string(&instructions_file).unwrap();
+
+    // Seed both a TaskCheckpoint and a recent Outbox notification to verify Dreaming omits the
+    // Outbox anti-nag / checkpoint prompt sections.
+    let now_ms = 2_000_000_000_000_i64;
+    runner
+        .outbox()
+        .save_task_checkpoint(&TaskCheckpoint::global(
+            "ORDINARY_CHECKPOINT_DO_NOT_INJECT_IN_DREAM",
+            Some("ci".to_owned()),
+            now_ms - 1_000,
+        ))
+        .unwrap();
+
+    let report = runner.run_dream(true, now_ms).await.unwrap();
+    assert_eq!(report.status, DreamOutcomeStatus::Completed);
+
+    let reqs = server.captured_requests();
+    assert_eq!(reqs.len(), 2);
+
+    let dream_tools: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+
+    for forbidden in [
+        "outbox_send",
+        "checkpoint_save",
+        "channel_thread_context",
+        "workspace_enter",
+        "schedule",
+        "spawn_agent",
+        "send_message",
+        "followup_task",
+        "wait_agent",
+        "interrupt_agent",
+        "list_agents",
+        "codemode",
+        "tool_search",
+        "memory",
+        "skill_manage",
+    ] {
+        assert!(
+            !dream_tools.contains(&forbidden),
+            "Dreaming tool loadout must NOT expose `{forbidden}`: {dream_tools:?}"
+        );
+    }
+    for expected in ["read", "write", "edit", "bash", "hashline_edit"] {
+        assert!(
+            dream_tools.contains(&expected),
+            "Dreaming tool loadout must retain `{expected}`: {dream_tools:?}"
+        );
+    }
+
+    let dream_sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(dream_sys.contains("<daemon_instructions>"));
+    assert!(dream_sys.contains("## Memory Index"));
+    assert!(!dream_sys.contains("Unattended Daemon Execution Guidance"));
+    assert!(!dream_sys.contains("Recent Outbox Context"));
+    assert!(!dream_sys.contains("ORDINARY_CHECKPOINT_DO_NOT_INJECT_IN_DREAM"));
+
+    assert_eq!(
+        fs::read_to_string(&instructions_file).unwrap(),
+        original_instructions
+    );
+    assert_eq!(
+        fs::read_to_string(&note_path).unwrap(),
+        "# Dream Only\nSafe note.\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&note_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    runner.shutdown().await.unwrap();
 }

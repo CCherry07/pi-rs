@@ -310,7 +310,7 @@ pub(super) fn has_command_substitution(cmd: &str) -> bool {
             idx += 1;
         } else if in_double {
             if ch == b'\\' {
-                idx += 2;
+                idx = (idx + 2).min(bytes.len());
                 continue;
             }
             if ch == b'"' {
@@ -333,10 +333,12 @@ pub(super) fn has_command_substitution(cmd: &str) -> bool {
                     idx += 1;
                 }
                 b'\\' => {
-                    idx += 2;
+                    idx = (idx + 2).min(bytes.len());
                 }
                 b'`' => return true,
-                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'(' => return true,
+                b'$' | b'<' | b'>' if idx + 1 < bytes.len() && bytes[idx + 1] == b'(' => {
+                    return true;
+                }
                 _ => idx += 1,
             }
         }
@@ -345,7 +347,7 @@ pub(super) fn has_command_substitution(cmd: &str) -> bool {
 }
 
 /// Extracts every top-level command segment split on `&&`, `||`, `;`, `|`, `\n` plus any nested
-/// `$(...)` or `` `...` `` command substitutions (for `deny`, `ask`, and high-risk inspection).
+/// `$(...)`, `` `...` ``, `<(...)`, or `>(...)` substitutions (for `deny`, `ask`, and high-risk inspection).
 pub(super) fn extract_shell_segments(cmd: &str) -> Vec<String> {
     let mut results = Vec::new();
     let mut queue = vec![cmd.to_owned()];
@@ -479,54 +481,31 @@ pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
             idx += 1;
             continue;
         }
-        if ch == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'(' {
+        if (ch == b'$' || (!in_double && matches!(ch, b'<' | b'>')))
+            && idx + 1 < bytes.len()
+            && bytes[idx + 1] == b'('
+        {
             let content_start = idx + 2;
-            let mut depth = 1usize;
-            let mut j = content_start;
-            while j < bytes.len() && depth > 0 {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(bytes.len());
-                    continue;
+            if let Some(end) = find_closing_paren(bytes, content_start, 0) {
+                let inner = cmd[content_start..end].trim();
+                if !inner.is_empty() {
+                    found.push(inner.to_owned());
                 }
-                if bytes[j] == b'(' {
-                    depth += 1;
-                } else if bytes[j] == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = cmd[content_start..j].trim();
-                        if !inner.is_empty() {
-                            found.push(inner.to_owned());
-                        }
-                        idx = j + 1;
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if depth > 0 {
+                idx = end + 1;
+            } else {
                 idx += 2;
             }
             continue;
         }
         if ch == b'`' {
             let content_start = idx + 1;
-            let mut j = content_start;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(bytes.len());
-                    continue;
+            if let Some(end) = find_closing_backtick(bytes, content_start) {
+                let inner = cmd[content_start..end].trim();
+                if !inner.is_empty() {
+                    found.push(inner.to_owned());
                 }
-                if bytes[j] == b'`' {
-                    let inner = cmd[content_start..j].trim();
-                    if !inner.is_empty() {
-                        found.push(inner.to_owned());
-                    }
-                    idx = j + 1;
-                    break;
-                }
-                j += 1;
-            }
-            if j >= bytes.len() {
+                idx = end + 1;
+            } else {
                 idx += 1;
             }
             continue;
@@ -535,6 +514,83 @@ pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
     }
 
     found
+}
+
+fn find_closing_paren(bytes: &[u8], content_start: usize, depth: u8) -> Option<usize> {
+    const MAX_PAREN_DEPTH: u8 = 32;
+    if depth > MAX_PAREN_DEPTH {
+        return None;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut j = content_start;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'\\' {
+            j = (j + 2).min(bytes.len());
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+                j += 1;
+            } else if b == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+                let end = find_closing_paren(bytes, j + 2, depth + 1)?;
+                j = end + 1;
+            } else if b == b'`' {
+                j = find_closing_backtick(bytes, j + 1).map_or(j + 1, |end| end + 1);
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                j += 1;
+            }
+            b'"' => {
+                in_double = true;
+                j += 1;
+            }
+            b'`' => {
+                j = find_closing_backtick(bytes, j + 1).map_or(j + 1, |end| end + 1);
+            }
+            b'$' | b'<' | b'>' if j + 1 < bytes.len() && bytes[j + 1] == b'(' => {
+                let end = find_closing_paren(bytes, j + 2, depth + 1)?;
+                j = end + 1;
+            }
+            b'(' => {
+                let end = find_closing_paren(bytes, j + 1, depth + 1)?;
+                j = end + 1;
+            }
+            b')' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn find_closing_backtick(bytes: &[u8], content_start: usize) -> Option<usize> {
+    let mut j = content_start;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j = (j + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[j] == b'`' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 pub(super) fn loose_shell_words(segment: &str) -> Vec<String> {

@@ -809,6 +809,22 @@ impl DaemonSessionRunner {
         if use_subagent_origin {
             overlay = overlay.with_execution_origin(SessionExecutionOrigin::Subagent);
         }
+        if is_dream_thread(&bound_thread) {
+            let mut dream_allowed_tools = vec![
+                "read".to_owned(),
+                "grep".to_owned(),
+                "find".to_owned(),
+                "ls".to_owned(),
+                "write".to_owned(),
+                "edit".to_owned(),
+                "bash".to_owned(),
+                "powershell".to_owned(),
+            ];
+            if has_hashline {
+                dream_allowed_tools.push("hashline_edit".to_owned());
+            }
+            overlay = overlay.with_allowed_tools(dream_allowed_tools);
+        }
 
         overlay
             .with_plugin(move || {

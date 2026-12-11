@@ -246,13 +246,13 @@ fn chain_or_stages_mutate_instructions(
         if is_readonly_bash_stage(prog, args, stage) {
             continue;
         }
-        if matches!(prog, "cp" | "ln" | "install") {
+        if matches!(prog, "cp" | "install") {
             if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args) {
                 return true;
             }
             continue;
         }
-        if matches!(prog, "mv" | "rsync") {
+        if matches!(prog, "mv" | "rsync" | "ln") {
             if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args)
                 || stage_or_chain_fragments_match(home_ctx, effective_cwd, stage)
             {

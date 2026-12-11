@@ -59,40 +59,44 @@ impl Plugin for DaemonSessionPlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        // 1. Register `outbox_send` and `checkpoint_save` bound to the live `RunOutboxContext`.
-        let outbox_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
-            Arc::new(OutboxSendTool::new(self.outbox.clone())),
-            Arc::clone(&self.state),
-            PathArgMode::None,
-        ));
-        context.register_tool(outbox_tool)?;
+        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
 
-        let checkpoint_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
-            Arc::new(CheckpointSaveTool::new(self.outbox.clone())),
-            Arc::clone(&self.state),
-            PathArgMode::None,
-        ));
-        context.register_tool(checkpoint_tool)?;
-
-        // 2. Register `channel_thread_context` when a `ChannelPluginDriver` is attached.
-        if let Some(ref driver) = self.channel_driver {
-            let raw_ctx_tool = ChannelThreadContextTool::new(Arc::clone(driver))
-                .with_default_thread(self.bound_thread.clone());
-            let ctx_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
-                Arc::new(raw_ctx_tool),
+        if !is_dream {
+            // 1. Register `outbox_send` and `checkpoint_save` bound to the live `RunOutboxContext`.
+            let outbox_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
+                Arc::new(OutboxSendTool::new(self.outbox.clone())),
                 Arc::clone(&self.state),
                 PathArgMode::None,
             ));
-            context.register_tool(ctx_tool)?;
-        }
+            context.register_tool(outbox_tool)?;
 
-        // 3. Register `workspace_enter`.
-        let enter_tool: Arc<dyn Tool> = Arc::new(WorkspaceEnterTool::new(
-            Arc::clone(&self.state),
-            self.worktrees.clone(),
-            Arc::clone(&self.extra_presets),
-        ));
-        context.register_tool(enter_tool)?;
+            let checkpoint_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
+                Arc::new(CheckpointSaveTool::new(self.outbox.clone())),
+                Arc::clone(&self.state),
+                PathArgMode::None,
+            ));
+            context.register_tool(checkpoint_tool)?;
+
+            // 2. Register `channel_thread_context` when a `ChannelPluginDriver` is attached.
+            if let Some(ref driver) = self.channel_driver {
+                let raw_ctx_tool = ChannelThreadContextTool::new(Arc::clone(driver))
+                    .with_default_thread(self.bound_thread.clone());
+                let ctx_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
+                    Arc::new(raw_ctx_tool),
+                    Arc::clone(&self.state),
+                    PathArgMode::None,
+                ));
+                context.register_tool(ctx_tool)?;
+            }
+
+            // 3. Register `workspace_enter`.
+            let enter_tool: Arc<dyn Tool> = Arc::new(WorkspaceEnterTool::new(
+                Arc::clone(&self.state),
+                self.worktrees.clone(),
+                Arc::clone(&self.extra_presets),
+            ));
+            context.register_tool(enter_tool)?;
+        }
 
         // 4. Override builtin filesystem & shell tools with `DaemonBoundTool` wrappers so mid-turn
         //    `workspace_enter` promotions immediately rebind `cwd` / `WorkspaceSnapshot`, enforce
@@ -139,7 +143,7 @@ impl Plugin for DaemonSessionPlugin {
             }
         }
 
-        if self.has_schedule {
+        if !is_dream && self.has_schedule {
             let dyn_schedule = DaemonDynamicScheduleTool::new(Arc::clone(&self.state))?;
             context.register_tool_override(Arc::new(DaemonBoundTool::new(
                 Arc::new(dyn_schedule),
@@ -168,21 +172,24 @@ impl Plugin for DaemonSessionPlugin {
             RunOutboxContext::now_ms_or_wall_clock,
         );
 
+        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
         let mut sections = Vec::new();
 
         // 0. Guide tool choice toward direct read-only tools so routine inspection does not
-        //    needlessly trip unattended `codemode` approvals.
-        sections.push(
-            "## Unattended Daemon Execution Guidance\n\
-             - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
-             - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
-             - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
-                .to_owned(),
-        );
+        //    needlessly trip unattended `codemode` approvals (omitted in Dreaming passes).
+        if !is_dream {
+            sections.push(
+                "## Unattended Daemon Execution Guidance\n\
+                 - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
+                 - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
+                 - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
+                    .to_owned(),
+            );
+        }
 
         // 1. If the session has promoted into a repository via `workspace_enter`, inject
         //    the live entered working directory, branch, and repository instructions per run.
-        if let Some(ref ws_name) = ws_state.workspace_name {
+        if !is_dream && let Some(ref ws_name) = ws_state.workspace_name {
             let mode_label = match ws_state.mode {
                 Some(WorkspaceEnterMode::IsolatedWorktree) => "isolated_worktree",
                 Some(WorkspaceEnterMode::ReadOnly) | None => "read_only",
@@ -225,18 +232,21 @@ impl Plugin for DaemonSessionPlugin {
             .map_err(|err| PluginError::Failure(err.to_string()))?;
         sections.push(index_section);
 
-        // 3. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`.
-        let effective_workspace = ws_state.workspace_name.clone().or_else(|| {
-            run_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.workspace().map(str::to_owned))
-        });
-        let since_ms = now_ms.saturating_sub(NOTIFICATION_LEDGER_WINDOW_MS);
-        if let Some(outbox_prompt) = self
-            .outbox
-            .recent_notifications_prompt(effective_workspace.as_deref(), since_ms)
-        {
-            sections.push(outbox_prompt);
+        // 3. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`
+        //    (omitted in Dreaming passes).
+        if !is_dream {
+            let effective_workspace = ws_state.workspace_name.clone().or_else(|| {
+                run_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.workspace().map(str::to_owned))
+            });
+            let since_ms = now_ms.saturating_sub(NOTIFICATION_LEDGER_WINDOW_MS);
+            if let Some(outbox_prompt) = self
+                .outbox
+                .recent_notifications_prompt(effective_workspace.as_deref(), since_ms)
+            {
+                sections.push(outbox_prompt);
+            }
         }
 
         if self.frozen_prefix.is_empty() && sections.is_empty() {

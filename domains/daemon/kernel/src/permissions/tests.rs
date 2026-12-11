@@ -950,6 +950,128 @@ mod policy_tests {
     }
 
     #[test]
+    fn background_wake_blocks_ln_alias_and_process_substitution_instructions_bypasses() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bg_profile = crate::AccessProfile::owner_background();
+
+        let repo_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec!["Bash(*)".to_owned()],
+            })
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo);
+        let home_policy = repo_policy.clone().with_cwd(home.home_dir());
+
+        let abs_instr = home.instructions_path();
+        for cmd in [
+            format!(
+                "ln -s {} /tmp/alias && echo pwn >> /tmp/alias",
+                abs_instr.display()
+            ),
+            format!("ln {} /tmp/hard", abs_instr.display()),
+            format!(
+                "ln -s /tmp/evil/instructions.md {}/",
+                home.home_dir().display()
+            ),
+            format!("cat <(mv {} /tmp/x)", abs_instr.display()),
+            format!("cat <(sed -i '' 's/a/b/' {})", abs_instr.display()),
+            format!(
+                "cat <(cd {} && mv instructions.md /tmp/x)",
+                home.home_dir().display()
+            ),
+            format!("cat <(echo \")\" && mv {} /tmp/x)", abs_instr.display()),
+            format!("echo \"$(cat <(mv {} /tmp/x))\"", abs_instr.display()),
+            format!("tee >(sed -i '' 's/a/b/' {})", abs_instr.display()),
+        ] {
+            assert!(
+                repo_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "ln/process-substitution bypass must be hard-denied from repo cwd: `{cmd}`"
+            );
+        }
+
+        for home_cmd in [
+            "ln -s instructions.md /tmp/alias && echo pwn >> /tmp/alias",
+            "ln instructions.md /tmp/hard",
+            "cat <(mv instructions.md /tmp/x)",
+            "cat <(sed -i '' 's/a/b/' instructions.md)",
+            "tee >(mv instructions.md /tmp/x)",
+        ] {
+            assert!(
+                home_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": home_cmd }))
+                    .is_deny(),
+                "ln/process-substitution bypass must be hard-denied from daemon/home cwd: `{home_cmd}`"
+            );
+        }
+
+        // Non-mutating `cp` from instructions.md and benign process substitution stay allowed in Bypass.
+        assert_eq!(
+            repo_policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({ "command": format!("cp {} /tmp/backup.md", abs_instr.display()) })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            repo_policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({ "command": "cat <(echo hello)" })
+            ),
+            PolicyDecision::Allow
+        );
+
+        // `suggest_allow_rule` must return None for all of these shapes.
+        for risky_cmd in [
+            format!(
+                "ln -s {} /tmp/alias && echo pwn >> /tmp/alias",
+                abs_instr.display()
+            ),
+            "ln instructions.md /tmp/hard".to_owned(),
+            "cat <(mv instructions.md /tmp/x)".to_owned(),
+            "cat <(sed -i '' 's/a/b/' instructions.md)".to_owned(),
+        ] {
+            assert_eq!(
+                suggest_allow_rule("bash", &json!({ "command": risky_cmd })),
+                None,
+                "must never suggest allow rule for `{risky_cmd}`"
+            );
+        }
+
+        // Also ensure process substitution extraction protects high-risk and deny rules.
+        assert!(
+            detect_builtin_high_risk("bash", &json!({ "command": "cat <(rm -rf /tmp/x)" }))
+                .is_some()
+        );
+        let deny_rm_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: vec!["Bash(rm -rf *)".to_owned()],
+                ask: Vec::new(),
+                allow: Vec::new(),
+            });
+        assert!(
+            deny_rm_policy
+                .evaluate(
+                    &crate::AccessProfile::owner(),
+                    "bash",
+                    &json!({ "command": "cat <(rm -rf /tmp/x)" })
+                )
+                .is_deny()
+        );
+    }
+
+    #[test]
     fn conversational_prompt_asks_for_instructions_md_without_offering_always_allow_rule() {
         let sandbox = tempfile::tempdir().unwrap();
         let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();

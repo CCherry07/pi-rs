@@ -687,7 +687,14 @@ impl BoundDaemonEngine {
                 {
                     let dream_state = Arc::clone(&state);
                     active_dream = Some(tokio::spawn(async move {
-                        let _ = dream_state.host.run_dream(false, dream_now_ms).await;
+                        let recheck_now_ms = pi_utils::time::unix_timestamp_ms();
+                        let recheck_activity_ms = dream_state
+                            .last_ordinary_activity_ms
+                            .load(Ordering::Acquire);
+                        let _ = dream_state
+                            .host
+                            .poll_idle_dream(recheck_now_ms, 0, recheck_activity_ms)
+                            .await;
                         dream_state.wake_notify.notify_one();
                     }));
                 }

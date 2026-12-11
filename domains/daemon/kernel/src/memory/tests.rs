@@ -1075,6 +1075,98 @@ fn dreaming_scheduler_skipped_budget_sets_24h_cooldown_without_advancing_reviewe
 }
 
 #[test]
+fn dreaming_scheduler_skipped_budget_clamps_short_or_zero_interval_to_scan_throttle_floor() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = crate::DurableInbox::new(store.clone(), pairing);
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let t0 = 1_750_000_000_000_i64;
+    let session_path = sessions_dir.join("sess-spin.jsonl");
+    {
+        let mut f = std::fs::File::create(&session_path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-spin","createdAt":1750000000000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"m1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:00Z","message":{{"role":"user","content":"Spin check","timestamp":1750000000000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(t0 as u64))
+            .unwrap();
+    }
+
+    let cfg = std::sync::Arc::new(std::sync::RwLock::new(DreamingConfig {
+        enabled: true,
+        interval_ms: 0,
+        min_idle_ms: 0,
+        ..DreamingConfig::default()
+    }));
+    let scheduler = DreamingScheduler::new(store, inbox, &sessions_dir, DreamingConfig::default())
+        .with_shared_config(std::sync::Arc::clone(&cfg));
+
+    let t1 = t0 + 1_000;
+    assert!(
+        scheduler
+            .poll_automatic_due(t1, 0, t1)
+            .expect("due with interval_ms = 0")
+    );
+
+    let skipped = scheduler
+        .record_skipped_budget(t1)
+        .expect("record skipped budget with interval_ms = 0");
+    assert!(
+        skipped.cooldown_until_ms >= t1 + DREAMING_SCAN_THROTTLE_MS,
+        "skipped_budget with interval_ms = 0 must enforce at least {DREAMING_SCAN_THROTTLE_MS}ms cooldown, got {}",
+        skipped.cooldown_until_ms - t1
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(t1, 0, t1)
+            .expect("poll immediately after skipped_budget must return false")
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(
+                t1 + DREAMING_SCAN_THROTTLE_MS - 1,
+                0,
+                t1 + DREAMING_SCAN_THROTTLE_MS - 1
+            )
+            .expect("poll 1ms before 60s floor expiry must return false")
+    );
+
+    // Non-zero interval < 60_000ms must also clamp to 60_000ms floor.
+    cfg.write().unwrap().interval_ms = 5_000;
+    let t2 = t1 + DREAMING_SCAN_THROTTLE_MS;
+    assert!(
+        scheduler
+            .poll_automatic_due(t2, 0, t2)
+            .expect("due once 60s cooldown expires")
+    );
+    let skipped_short = scheduler
+        .record_skipped_budget(t2)
+        .expect("record skipped budget with interval_ms = 5_000");
+    assert_eq!(
+        skipped_short.cooldown_until_ms,
+        t2 + DREAMING_SCAN_THROTTLE_MS
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(t2 + 10_000, 0, t2 + 10_000)
+            .expect("poll after 10s with 5s interval must still be blocked by 60s floor")
+    );
+}
+
+#[test]
 fn collect_incremental_transcripts_excludes_dreaming_jsonl_empty_headers_and_truncates_utf8_safely()
 {
     use std::io::Write as _;
@@ -1365,6 +1457,43 @@ fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pe
             .load_task_checkpoint(Some("ws-boundary-7d"))
             .unwrap()
             .is_some()
+    );
+
+    // 5b. A `workspace = NULL` checkpoint with non-`'global'` `scope_key` belongs strictly to
+    //     the global branch (disjoint from the `workspace IS NOT NULL AND scope_key != 'global'`
+    //     branch) and is NOT protected by a workspace-scoped pending approval.
+    scheduler
+        .store()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO task_checkpoints (scope_key, workspace, summary, waiting_for, updated_at_ms)
+                 VALUES ('ws-stale-with-pending-null-ws', NULL, 'Null workspace', NULL, ?1)",
+                rusqlite::params![now_ms - ttl_ms - 50_000],
+            )
+            .map_err(crate::storage::classify_sqlite_error)
+        })
+        .unwrap();
+    approvals
+        .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+            session_id: "sess-ws-null-ws-pending",
+            run_id: "run-2b",
+            tool_call_id: "tc-2b",
+            tool_name: "bash",
+            canonical_args_json: crate::canonical_json_string(&args_val),
+            canonical_args_hash: crate::canonical_args_hash(&args_val),
+            summary: "ws-null-ws approval".to_owned(),
+            run_ctx: Some(&run_ctx_ws),
+            fallback_target: &crate::OutboxTarget::Thread {
+                thread: thread_ws.clone(),
+            },
+            fallback_workspace: Some("ws-stale-with-pending-null-ws"),
+            now_ms: now_ms - 10_000,
+        })
+        .unwrap();
+    assert_eq!(
+        scheduler.prune_stale_checkpoints(now_ms).unwrap(),
+        1,
+        "workspace IS NULL row must not match workspace-scoped pending approval branch"
     );
 
     // 6. Re-seed stale global checkpoint WITH an active global pending approval (`workspace = None`) -> KEEP.

@@ -3389,7 +3389,6 @@ dependencies = [
  "pi-session",
  "pi-session-jsonl",
  "pi-settings",
- "pi-test-support",
  "pi-utils",
  "pi-workspace",
  "regex",

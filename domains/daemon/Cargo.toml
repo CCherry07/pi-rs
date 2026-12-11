@@ -44,5 +44,4 @@ unicode-normalization = "0.1.25"
 axum = "0.8"
 base64 = "0.22"
 pi-session.workspace = true
-pi-test-support.workspace = true
 tokio = { workspace = true, features = ["net"] }
