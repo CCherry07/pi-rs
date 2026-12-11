@@ -13,9 +13,9 @@ use pi_core::Environment;
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
     DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
-    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OncallGroupSpec,
-    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir,
-    SupervisorOptions, WorkerExit, exit_code_for_daemon_error, run_supervisor_with_options,
+    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode,
+    PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir, SupervisorOptions,
+    WorkerExit, exit_code_for_daemon_error, run_supervisor_with_options,
 };
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
@@ -76,20 +76,8 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
         DaemonCommand::Pair {
             channel_id,
             list,
-            oncall_group,
-            workspace,
             json,
-        } => {
-            run_pair(
-                cli,
-                channel_id.as_deref(),
-                *list,
-                oncall_group.as_deref(),
-                workspace.as_deref(),
-                *json,
-            )
-            .await
-        }
+        } => run_pair(cli, channel_id.as_deref(), *list, *json).await,
         DaemonCommand::Handoff {
             session,
             to,
@@ -1310,33 +1298,14 @@ async fn run_pair(
     cli: &Cli,
     channel_id: Option<&str>,
     list: bool,
-    oncall_group: Option<&str>,
-    workspace: Option<&str>,
     json_output: bool,
 ) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
 
-    let oncall_spec = match oncall_group {
-        Some(conv_id) => {
-            let ch = channel_id.ok_or_else(|| {
-                "channel_id is required when allowlisting an --oncall-group".to_owned()
-            })?;
-            let ws = workspace.ok_or_else(|| {
-                "--workspace is required when allowlisting an --oncall-group".to_owned()
-            })?;
-            Some(OncallGroupSpec {
-                channel_id: ch.to_owned(),
-                conversation_id: conv_id.to_owned(),
-                workspace: ws.to_owned(),
-            })
-        }
-        None => None,
-    };
-
-    let effective_list = list || (channel_id.is_none() && oncall_spec.is_none());
+    let effective_list = list || channel_id.is_none();
     let report = client
-        .pair(channel_id.map(str::to_owned), effective_list, oncall_spec)
+        .pair(channel_id.map(str::to_owned), effective_list)
         .await
         .map_err(|err| format_ipc_error(&agent_dir, err))?;
 
@@ -1356,16 +1325,6 @@ async fn run_pair(
             println!(
                 "  - {}: owner `{}` (thread `{}`)",
                 entry.channel_id, entry.owner_user_id, entry.paired_thread
-            );
-        }
-        println!(
-            "Allowlisted Oncall groups ({}):",
-            report.oncall_groups.len()
-        );
-        for group in &report.oncall_groups {
-            println!(
-                "  - {}:{}: workspace `{}`",
-                group.channel_id, group.conversation_id, group.workspace
             );
         }
     }

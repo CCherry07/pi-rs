@@ -96,7 +96,6 @@ pub(crate) struct DaemonSessionState {
     pub agent_dir: PathBuf,
     pub project_trust: ProjectTrustService,
     project_trusted: AtomicBool,
-    pub is_guest_oncall: bool,
     pub base_allowlisted_build_commands: Vec<String>,
     pub session_id_hint: RwLock<Option<String>>,
     pub state_sidecar_path: Option<PathBuf>,
@@ -117,12 +116,10 @@ impl DaemonSessionState {
         base_allowlisted_build_commands: Vec<String>,
         state_sidecar_path: Option<PathBuf>,
     ) -> Self {
-        let is_guest_oncall = initial_access_profile.is_guest_oncall();
         Self {
             agent_dir,
             project_trust,
             project_trusted: AtomicBool::new(initial_project_trusted),
-            is_guest_oncall,
             base_allowlisted_build_commands,
             session_id_hint: RwLock::new(None),
             state_sidecar_path,
@@ -187,9 +184,6 @@ impl DaemonSessionState {
     }
 
     pub(crate) fn set_background_wake(&self, is_background_wake: bool) {
-        if self.is_guest_oncall {
-            return;
-        }
         let mut profile = self
             .access_profile
             .write()
@@ -206,17 +200,8 @@ impl DaemonSessionState {
     }
 
     /// Returns canonicalizable attachment root allowlist for Owner sessions
-    /// (`[active_workspace_roots..., <agent_dir>/daemon/attachments, std::env::temp_dir()]`),
-    /// or an empty list for `GuestOncall` sessions.
+    /// (`[active_workspace_roots..., <agent_dir>/daemon/attachments, std::env::temp_dir()]`).
     pub(crate) fn allowed_attachment_roots(&self) -> Vec<PathBuf> {
-        let profile_is_guest = self
-            .access_profile
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_guest_oncall();
-        if self.is_guest_oncall || profile_is_guest {
-            return Vec::new();
-        }
         let ws_state = self
             .workspace
             .read()
@@ -246,16 +231,12 @@ impl DaemonSessionState {
     /// `agent_dir`, and `now_ms` across warm cached wakes and mid-turn promotions.
     pub(crate) fn effective_run_context(&self) -> Option<RunOutboxContext> {
         let mut ctx = self.current_run_context()?;
-        if self.is_guest_oncall || ctx.access_profile().is_guest_oncall() {
-            ctx = ctx.with_allowed_attachment_roots(Vec::new());
-        } else {
-            if let Some(active_ws) = self.active_workspace_name() {
-                ctx = ctx.with_workspace(active_ws);
-            }
-            ctx = ctx
-                .with_allowed_attachment_roots(self.allowed_attachment_roots())
-                .with_agent_dir(self.agent_dir.clone());
+        if let Some(active_ws) = self.active_workspace_name() {
+            ctx = ctx.with_workspace(active_ws);
         }
+        ctx = ctx
+            .with_allowed_attachment_roots(self.allowed_attachment_roots())
+            .with_agent_dir(self.agent_dir.clone());
         Some(ctx)
     }
 
@@ -271,9 +252,6 @@ impl DaemonSessionState {
     }
 
     pub(crate) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
-        if self.is_guest_oncall {
-            return;
-        }
         let source_root = persisted
             .source_repo_root
             .as_deref()
@@ -484,18 +462,6 @@ impl Tool for WorkspaceEnterTool {
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
-        if self.state.is_guest_oncall
-            || self
-                .state
-                .access_profile
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_guest_oncall()
-        {
-            return Err(ToolError::Execution(
-                "workspace_enter is not permitted in GuestOncall sessions".to_owned(),
-            ));
-        }
 
         let args = WorkspaceEnterArgs::parse(&input)?;
         let preset = self.resolve_preset(&args.workspace)?;
@@ -796,8 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_run_context_updates_allowed_attachment_roots_for_owner_and_stays_empty_for_guest()
-    {
+    fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
         let temp = tempfile::tempdir().unwrap();
         let agent_dir = temp.path().join("agent");
         let home_dir = agent_dir.join("daemon/home");
@@ -878,53 +843,6 @@ mod tests {
             after
                 .allowed_attachment_roots()
                 .contains(&std::env::temp_dir())
-        );
-
-        let guest_state = DaemonSessionState::new(
-            agent_dir,
-            trust,
-            false,
-            DaemonWorkspaceState {
-                workspace_name: Some("ws".to_owned()),
-                mode: Some(WorkspaceEnterMode::ReadOnly),
-                snapshot: WorkspaceSpec::from_cwd(&wt_dir).snapshot(),
-                confine_to_roots: true,
-                worktree: None,
-                workspace_instructions: None,
-                context_files: Vec::new(),
-            },
-            AccessProfile::guest_oncall("ws"),
-            Vec::new(),
-            None,
-        );
-        guest_state.set_run_context(
-            Some(
-                RunOutboxContext::conversational(thread)
-                    .with_access_profile(AccessProfile::guest_oncall("ws")),
-            ),
-            0,
-        );
-        let guest_ctx = guest_state.effective_run_context().unwrap();
-        assert!(
-            guest_ctx.allowed_attachment_roots().is_empty(),
-            "guest oncall allowed_attachment_roots must remain empty"
-        );
-
-        // Even on a cached owner state, a GuestOncall RunOutboxContext must fail closed with empty roots.
-        owner_state.set_run_context(
-            Some(
-                RunOutboxContext::conversational(pi_plugin::channel::ThreadKey::new(
-                    "local-webhook",
-                    "group-mixed",
-                ))
-                .with_access_profile(AccessProfile::guest_oncall("ws")),
-            ),
-            0,
-        );
-        let mixed_guest_ctx = owner_state.effective_run_context().unwrap();
-        assert!(
-            mixed_guest_ctx.allowed_attachment_roots().is_empty(),
-            "GuestOncall run context on cached owner state must fail closed with empty roots"
         );
     }
 }

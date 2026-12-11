@@ -30,9 +30,6 @@ pub enum AccessProfile {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_background_wake: bool,
     },
-    GuestOncall {
-        workspace: String,
-    },
 }
 
 impl AccessProfile {
@@ -52,18 +49,8 @@ impl AccessProfile {
         }
     }
 
-    pub fn guest_oncall(workspace: impl Into<String>) -> Self {
-        Self::GuestOncall {
-            workspace: workspace.into(),
-        }
-    }
-
     pub fn is_owner(&self) -> bool {
         matches!(self, Self::Owner { .. })
-    }
-
-    pub fn is_guest_oncall(&self) -> bool {
-        matches!(self, Self::GuestOncall { .. })
     }
 
     pub fn is_background_wake(&self) -> bool {
@@ -71,7 +58,6 @@ impl AccessProfile {
             Self::Owner {
                 is_background_wake, ..
             } => *is_background_wake,
-            Self::GuestOncall { .. } => false,
         }
     }
 
@@ -86,13 +72,11 @@ impl AccessProfile {
                 allowlisted_build_commands,
                 is_background_wake,
             },
-            guest @ Self::GuestOncall { .. } => guest,
         }
     }
 }
 
-/// Manages 6-digit owner pairing codes, channel owner bindings, default owner routes,
-/// and allowlisted shared Oncall group conversations.
+/// Manages 6-digit owner pairing codes, channel owner bindings, and default owner routes.
 #[derive(Debug, Clone)]
 pub struct PairingService {
     store: DaemonStore,
@@ -196,32 +180,6 @@ impl PairingService {
         })
     }
 
-    /// Allowlists a group conversation on `channel_id` for shared Guest Oncall access bound to `workspace`.
-    pub fn allow_oncall_group(
-        &self,
-        channel_id: &str,
-        conversation_id: &str,
-        workspace: &str,
-    ) -> Result<(), DaemonError> {
-        let channel_id = require_non_empty(channel_id, "channel_id")?;
-        let conversation_id = require_non_empty(conversation_id, "conversation_id")?;
-        let workspace = require_non_empty(workspace, "workspace")?;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
-
-        self.store.with_immediate_tx(|tx| {
-            tx.execute(
-                "INSERT INTO oncall_groups (channel_id, conversation_id, workspace, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(channel_id, conversation_id) DO UPDATE SET
-                     workspace = excluded.workspace,
-                     updated_at_ms = excluded.updated_at_ms",
-                params![channel_id, conversation_id, workspace, now_ms],
-            )
-            .map_err(classify_sqlite_error)?;
-            Ok(())
-        })
-    }
-
     pub fn is_owner(&self, channel_id: &str, sender_id: &str) -> Result<bool, DaemonError> {
         let channel_id = channel_id.trim();
         let sender_id = sender_id.trim();
@@ -269,20 +227,6 @@ impl PairingService {
         })
     }
 
-    pub fn oncall_workspace(
-        &self,
-        channel_id: &str,
-        conversation_id: &str,
-    ) -> Result<Option<String>, DaemonError> {
-        let channel_id = channel_id.trim();
-        let conversation_id = conversation_id.trim();
-        if channel_id.is_empty() || conversation_id.is_empty() {
-            return Ok(None);
-        }
-        self.store
-            .with_conn(|conn| oncall_workspace_in_conn(conn, channel_id, conversation_id))
-    }
-
     pub fn list_owner_pairings(&self) -> Result<Vec<crate::OwnerPairingEntry>, DaemonError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -310,29 +254,6 @@ impl PairingService {
                     owner_user_id,
                     paired_thread,
                     paired_at_ms,
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    pub fn list_oncall_groups(&self) -> Result<Vec<crate::OncallGroupEntry>, DaemonError> {
-        self.store.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT channel_id, conversation_id, workspace, updated_at_ms
-                     FROM oncall_groups
-                     ORDER BY channel_id ASC, conversation_id ASC",
-                )
-                .map_err(classify_sqlite_error)?;
-            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
-                out.push(crate::OncallGroupEntry {
-                    channel_id: row.get(0).map_err(classify_sqlite_error)?,
-                    conversation_id: row.get(1).map_err(classify_sqlite_error)?,
-                    workspace: row.get(2).map_err(classify_sqlite_error)?,
-                    updated_at_ms: row.get(3).map_err(classify_sqlite_error)?,
                 });
             }
             Ok(out)
@@ -371,20 +292,6 @@ pub(crate) fn is_owner_in_conn(
         .optional()
         .map_err(classify_sqlite_error)?;
     Ok(paired_owner.as_deref() == Some(sender_id))
-}
-
-pub(crate) fn oncall_workspace_in_conn(
-    conn: &rusqlite::Connection,
-    channel_id: &str,
-    conversation_id: &str,
-) -> Result<Option<String>, DaemonError> {
-    conn.query_row(
-        "SELECT workspace FROM oncall_groups WHERE channel_id = ?1 AND conversation_id = ?2",
-        params![channel_id, conversation_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(classify_sqlite_error)
 }
 
 pub(crate) fn redeem_code_in_tx(

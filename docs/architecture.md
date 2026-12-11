@@ -5091,14 +5091,8 @@ tokens and zero idle session RAM between discrete wakes:
      `LocalRetained` settlement when no owner route is paired, lease-protected retry backoff, and a
      `<3,500`-byte 48-hour rolling notification + `TaskCheckpoint` prompt summary injected via
      `before_agent_start` (evicting dead-lettered items so failed alerts are never suppressed).
-- **Guest Oncall restricted generation profile:** Messages from non-owner teammates in allowlisted
-  `oncall_groups` execute under `AccessProfile::GuestOncall { workspace }`. `ProductSessionFactory`
-  and `DaemonSessionPlugin` construct a stripped generation omitting `bash`, `powershell`, `write`,
-  `edit`, `hashline_edit`, `workspace_enter`, `schedule`, `spawn_agent`, Hermes personal
-  `MEMORY.md`/`USER.md` memory files and tools, and any MCP server without `"sharedOncall": true`,
-  locking `channel_thread_context` to the originating group thread, enforcing symlink-safe
-  `WorkspacePathGuard` read confinement, and denying disallowed calls synchronously without creating
-  `PendingApproval` spam for the Owner.
+- **Strict single-owner admission:** Every channel message from an unpaired or non-owner principal
+  is dropped silently at `DurableInbox` admission (0 LLM tokens, 0 sessions, 0 pending approvals).
 - **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 3):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/inbox/{source}`,
   first-party `pi-plugin-feishu`, and external native `cdylib` plugins such as Slack/Telegram)
@@ -5138,12 +5132,12 @@ tokens and zero idle session RAM between discrete wakes:
     multi-image `post`) and files download with a 1.2s fast-path ACK budget (and bounded async
     fallback) into `0700`/`0600` `<agent_dir>/daemon/attachments/feishu/<message_id>/` (7-day
     startup GC; SQLite `state.db` stores only local paths, never raw image bytes). `CodingDaemonSessionRunner`
-    loads staged images via `pi-media` into `SessionInput.images` while stripping non-image local
-    paths for `GuestOncall`. Outbound attachments (`outbox_send` `path`) are fenced at the host:
-    `GuestOncall` is hard-denied, while Owner sessions canonicalize paths against active workspace /
-    worktree / `daemon/attachments` / temp roots and block sensitive paths (`~/.ssh`, `~/.aws`,
-    `auth.json`, `mcp-auth.json`, `channels.json`, `state.db`, `.env*`) before uploading via
-    `POST /im/v1/images` (embedded `img` in card) or `POST /im/v1/files` (follow-up `file` message).
+    loads staged images via `pi-media` into `SessionInput.images` and includes local path hints for
+    non-image files. Outbound attachments (`outbox_send` `path`) are fenced at the host: Owner
+    sessions canonicalize paths against active workspace / worktree / `daemon/attachments` / temp
+    roots and block sensitive paths (`~/.ssh`, `~/.aws`, `auth.json`, `mcp-auth.json`,
+    `channels.json`, `state.db`, `.env*`) before uploading via `POST /im/v1/images` (embedded `img`
+    in card) or `POST /im/v1/files` (follow-up `file` message).
   - **`<agent_dir>/channels.json` (`0600`) & env fallback (`apps/pi-cli`):** `apps/pi-cli` loads
     `<agent_dir>/channels.json` inside `ChannelDiscoveryConfig::build_factories` (rejecting
     symlinks, non-regular files, and Unix modes with `mode & 0o077 != 0` with exit code `64`

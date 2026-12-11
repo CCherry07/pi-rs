@@ -3,7 +3,7 @@
 //! Domain-neutral single-owner Always-On daemon kernel (`pi-daemon`).
 //!
 //! Owns the `0700`/`0600` private state directory guard, bundled SQLite WAL state store,
-//! 6-digit owner pairing & oncall group registry, durable event inbox, durable outbox
+//! 6-digit owner pairing registry, durable event inbox, durable outbox
 //! (Silent Runs, Quiet Hours, 48h anti-nag ledger), host outbox/thread tools, and the
 //! built-in loopback `local-webhook` reference channel.
 
@@ -43,7 +43,7 @@ pub use ipc::{
     DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
     DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport,
     DaemonSteerReport, DaemonWorktreeInfo, InboxQueueCounts, IpcRequest, IpcResponse,
-    OncallGroupEntry, OncallGroupSpec, OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,
+    OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,
 };
 pub use outbox::{
     DispatchReport, DurableOutbox, FinalizeRunOutcome, MAX_RECENT_NOTIFICATIONS_PROMPT_BYTES,

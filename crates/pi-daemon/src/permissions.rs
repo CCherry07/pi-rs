@@ -16,7 +16,6 @@ use crate::AccessProfile;
 /// guardrails.
 ///
 /// Security invariants that no mode may relax:
-/// - [`AccessProfile::GuestOncall`] is permanently locked to read-only inspection (`Deny` on mutations).
 /// - Background wakes (`is_background_wake == true`) always hard-deny standing `schedule` mutations,
 ///   clamp [`OwnerPermissionMode::Bypass`] to [`OwnerPermissionMode::Auto`], and use conservative
 ///   [`OwnerPermissionMode::Default`] fallbacks for unallowlisted mutations.
@@ -49,7 +48,7 @@ pub enum OwnerPermissionMode {
     #[serde(alias = "dontAsk", alias = "dont_ask")]
     DontAsk,
     /// Skips approval prompts on direct Owner turns (`!is_background_wake`) while still enforcing
-    /// explicit `deny` rules, background-wake clamps, and `GuestOncall` isolation.
+    /// explicit `deny` rules and background-wake clamps.
     #[serde(
         alias = "bypassPermissions",
         alias = "bypass_permissions",
@@ -318,7 +317,7 @@ pub enum PolicyDecision {
     Allow,
     /// Requires owner approval; pause at 0 extra LLM turns when unattended.
     DeferForApproval { summary: String },
-    /// Hard-denied (such as explicit `deny` rules, `Plan`/`DontAsk`, or `GuestOncall`); never escalates to Outbox.
+    /// Hard-denied (such as explicit `deny` rules, `Plan`/`DontAsk`, or background-wake schedule mutations); never escalates to Outbox.
     Deny { reason: String },
 }
 
@@ -337,7 +336,7 @@ impl PolicyDecision {
 }
 
 /// Orthogonal unattended permission evaluator combining:
-/// 1. `GuestOncall` isolation & background-wake anti-self-escalation clamps,
+/// 1. Background-wake anti-self-escalation clamps,
 /// 2. Declarative `deny` > `ask` > `allow` [`PermissionRuleSet`] rules,
 /// 3. Permanent built-in high-risk `ask` guardrails,
 /// 4. Orthogonal [`OwnerPermissionMode`] defaults + optional pluggable [`RiskClassifier`].
@@ -423,31 +422,12 @@ impl UnattendedPolicy {
     ) -> PolicyDecision {
         let tool = tool_name.trim();
         match profile {
-            // Step 1: GuestOncall is permanently locked to read-only inspection.
-            AccessProfile::GuestOncall { workspace } => {
-                if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
-                    return PolicyDecision::Deny {
-                        reason: format!("Tool `{tool}` is denied by permission rule `{rule}`."),
-                    };
-                }
-                if (is_guest_readonly_builtin(tool) || self.extra_readonly_tools.contains(tool))
-                    && detect_builtin_high_risk(tool, canonical_args).is_none()
-                {
-                    PolicyDecision::Allow
-                } else {
-                    PolicyDecision::Deny {
-                        reason: format!(
-                            "Tool `{tool}` is denied for GuestOncall sessions (workspace {workspace:?} allows read-only inspection only)."
-                        ),
-                    }
-                }
-            }
             AccessProfile::Owner {
                 in_isolated_worktree,
                 allowlisted_build_commands,
                 is_background_wake,
             } => {
-                // Step 2: Background wakes never self-escalate standing schedules, and clamp Bypass -> Auto.
+                // Step 1: Background wakes never self-escalate standing schedules, and clamp Bypass -> Auto.
                 if *is_background_wake && tool == "schedule" {
                     match canonical_args.get("action").and_then(Value::as_str) {
                         Some("follow_up" | "list" | "history") => {}
@@ -664,7 +644,7 @@ impl UnattendedPolicy {
     }
 
     fn is_plan_readonly_call(&self, tool: &str, canonical_args: &Value) -> bool {
-        if is_guest_readonly_builtin(tool)
+        if is_core_readonly_builtin(tool)
             || matches!(
                 tool,
                 "session_search"
@@ -1846,7 +1826,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn is_guest_readonly_builtin(tool: &str) -> bool {
+fn is_core_readonly_builtin(tool: &str) -> bool {
     matches!(
         tool,
         "read"
@@ -1861,7 +1841,7 @@ fn is_guest_readonly_builtin(tool: &str) -> bool {
 }
 
 fn is_owner_always_allowed_builtin(tool: &str) -> bool {
-    is_guest_readonly_builtin(tool)
+    is_core_readonly_builtin(tool)
         || matches!(
             tool,
             "workspace_enter" | "session_search" | "memory_search" | "memory"
@@ -2781,7 +2761,6 @@ mod tests {
     fn orthogonal_modes_guardrails_background_wakes_and_risk_classifier_behave_consistently() {
         let owner_fg = AccessProfile::owner();
         let owner_bg = AccessProfile::owner_background();
-        let guest = AccessProfile::guest_oncall("my-repo");
 
         let default_mode =
             UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::Default);
@@ -2895,7 +2874,7 @@ mod tests {
         );
 
         // Bypass allows interactive Owner calls, clamps background wakes to conservative Auto,
-        // and NEVER relaxes GuestOncall or background standing schedule mutations.
+        // and still hard-denies background standing schedule mutations.
         assert_eq!(
             bypass_mode.evaluate(
                 &owner_fg,
@@ -2912,11 +2891,6 @@ mod tests {
         assert!(
             bypass_mode
                 .evaluate(&owner_bg, "schedule", &json!({ "action": "create" }))
-                .is_deny()
-        );
-        assert!(
-            bypass_mode
-                .evaluate(&guest, "bash", &json!({ "command": "git status" }))
                 .is_deny()
         );
 

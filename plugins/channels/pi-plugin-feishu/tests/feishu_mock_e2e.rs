@@ -6,17 +6,16 @@
 //! - AC #1: WS endpoint handshake, ping/pong keepalive, fragmented `pbbp2` reassembly, `2 * PingInterval`
 //!   stale reconnect, and `< 3s` event/card ACK.
 //! - AC #2: 6-digit pairing code verification + automatic pairing confirmation receipt card.
-//! - AC #3: 1A P2P main/fork routing + 2A group `@Bot` (`bot_open_id`) + `reply_in_thread: true` + `GuestOncall`.
+//! - AC #3: 1A P2P main/fork routing + 2A group `@Bot` (`bot_open_id`) + `reply_in_thread: true` + non-owner drop.
 //! - AC #4: CardKit v1 streaming progress (`streaming_mode: true`, monotonic `sequence`), final replacement,
 //!   and guaranteed `PATCH /cards/:id/settings` (`streaming_mode: false`) across success and error paths.
 //! - AC #5: Transparent `Auto` fallback to `PATCH /im/v1/messages/:id` when CardKit lacks scope (`403`/`99991672`).
 //! - AC #6: Approval card 3s synchronous callback (`card.action.trigger`), non-owner guard (warning toast,
 //!   no `card` overwrite), owner Approve, and owner Revise Form submission waking the session.
 //! - AC #7: Inbound `post` multi-image fast download (`0700`/`0600`), `SessionInput.images` delivery with zero
-//!   raw bytes in SQLite `state.db`, `> 1.2s` slow download fast ACK + async admission, and `GuestOncall`
-//!   image-only policy.
+//!   raw bytes in SQLite `state.db`, and `> 1.2s` slow download fast ACK + async admission.
 //! - AC #8: Outbound `outbox_send` image upload (`POST /im/v1/images` -> card `img`) + file upload
-//!   (`POST /im/v1/files` -> follow-up `file` msg) + sensitive/outside-root/GuestOncall security fence.
+//!   (`POST /im/v1/files` -> follow-up `file` msg) + sensitive/outside-root security fence.
 //! - AC #9: `channel_thread_context` (`GET /im/v1/messages` chronological history) + atomic `DaemonEngine`
 //!   reload draining old WS, rejecting invalid configs without breaking the active WS, and switching cleanly.
 
@@ -1929,11 +1928,11 @@ async fn e2e_ws_handshake_ping_pong_fragment_stale_reconnect_and_3s_ack() {
 }
 
 // ---------------------------------------------------------------------------
-// AC #2 & #3: 6-digit pairing + auto receipt + 1A/2A routing + GuestOncall
+// AC #2 & #3: 6-digit pairing + auto receipt + 1A/2A routing + single-owner drop
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_with_guest_oncall() {
+async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_drops_non_owner() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
@@ -1949,13 +1948,6 @@ async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_with_guest_oncall(
         ScriptedTurn::Reply("P2P forked thread reply."),
         // 4. Group @Bot by Owner
         ScriptedTurn::Reply("Owner group thread reply."),
-        // 5. Group @Bot by GuestOncall (read-only tool allowed; bash/write absent)
-        ScriptedTurn::ToolCalls(vec![(
-            "guest-read-1",
-            "read",
-            json!({ "path": "src/lib.rs" }),
-        )]),
-        ScriptedTurn::Reply("Guest Oncall checked src/lib.rs: health is ok."),
     ])
     .await;
     write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
@@ -1988,24 +1980,13 @@ async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_with_guest_oncall(
     assert_eq!(openai.request_count(), 0);
     assert!(feishu.state.im_sent_messages.lock().unwrap().is_empty());
 
-    // 2. Issue 6-digit pairing code via IPC (`pi daemon pair feishu`) and allowlist oncall group.
+    // 2. Issue 6-digit pairing code via IPC (`pi daemon pair feishu`).
     let pair_report = ipc
-        .pair(Some(FEISHU_CHANNEL_ID.to_owned()), false, None)
+        .pair(Some(FEISHU_CHANNEL_ID.to_owned()), false)
         .await
         .expect("issue pairing code");
     let code = pair_report.issued_code.expect("6-digit code");
     assert_eq!(code.len(), 6);
-    ipc.pair(
-        Some(FEISHU_CHANNEL_ID.to_owned()),
-        false,
-        Some(pi_daemon::OncallGroupSpec {
-            channel_id: FEISHU_CHANNEL_ID.to_owned(),
-            conversation_id: "oc_group_oncall".to_owned(),
-            workspace: "checkout".to_owned(),
-        }),
-    )
-    .await
-    .expect("allowlist oncall group");
 
     // 3. Owner sends 6-digit pairing code in P2P -> paired + automatic confirmation card delivered!
     let ack_pair = feishu
@@ -2159,13 +2140,14 @@ async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_with_guest_oncall(
         })
         .await;
 
-    // 8. 2A Group with @Bot by non-owner teammate in allowlisted Oncall group -> GuestOncall read-only profile!
-    feishu
+    // 8. 2A Group with @Bot by non-owner teammate -> silently dropped (strict single-owner daemon).
+    let reqs_before_non_owner = openai.request_count();
+    let ack_non_owner = feishu
         .push_event(
-            "m_grp_guest",
+            "m_grp_non_owner",
             group_text_event(
-                "ev_grp_guest",
-                "om_grp_guest_1",
+                "ev_grp_non_owner",
+                "om_grp_non_owner_1",
                 "oc_group_oncall",
                 "ou_teammate_bob",
                 "@_user_1 inspect checkout health",
@@ -2174,37 +2156,16 @@ async fn e2e_six_digit_pairing_auto_receipt_and_1a_2a_routing_with_guest_oncall(
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(10)).await;
-    feishu
-        .wait_for_rest(Duration::from_secs(5), |st| {
-            st.has_thread_reply_with_text(
-                "om_grp_guest_1",
-                "Guest Oncall checked src/lib.rs: health is ok.",
-            )
-        })
-        .await;
-
-    // Verify GuestOncall tool list omitted mutating tools (`bash`, `write`, `edit`, `workspace_enter`)
-    // and created zero pending approvals.
-    let all_reqs = openai.captured_requests();
-    let guest_first_req = &all_reqs[4];
-    let guest_tool_names: Vec<&str> = guest_first_req["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
-    assert!(
-        guest_tool_names.contains(&"read"),
-        "GuestOncall must expose read tool: {guest_tool_names:?}"
+    assert_eq!(ack_non_owner.response_code, 200);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        openai.request_count(),
+        reqs_before_non_owner,
+        "non-owner group @Bot message must be dropped with zero LLM turns"
     );
-    for forbidden in ["bash", "write", "edit", "workspace_enter"] {
-        assert!(
-            !guest_tool_names.contains(&forbidden),
-            "GuestOncall must strip `{forbidden}` tool, got: {guest_tool_names:?}"
-        );
-    }
-    assert_eq!(ipc.status().await.unwrap().pending_approvals, 0);
+    let status_after = ipc.status().await.unwrap();
+    assert_eq!(status_after.inbox.completed, 4);
+    assert_eq!(status_after.pending_approvals, 0);
 
     engine.stop_and_join().await.expect("clean daemon stop");
 }
@@ -3112,11 +3073,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         ScriptedTurn::Reply("Saw delayed green screenshot."),
         // Turn 2: Positive Owner inbound `file` attachment -> local staged path provided to Owner LLM
         ScriptedTurn::Reply("Owner received staged report_in.log path."),
-        // Turn 3: GuestOncall inbound image allowed
-        ScriptedTurn::Reply("GuestOncall saw screenshot without file path."),
-        // Turn 4: GuestOncall inbound non-image file stripped from prompt
-        ScriptedTurn::Reply("GuestOncall did not receive local file path."),
-        // Turn 5..11: Owner (in thread `om_post_multi_1`) enters `checkout`, sends valid image+file,
+        // Turn 3..9: Owner (in thread `om_post_multi_1`) enters `checkout`, sends valid image+file,
         // tries `.env`, `.ssh/id_rsa`, `auth.json`, and outside-workspace `Cargo.toml`
         ScriptedTurn::ToolCalls(vec![(
             "ws-enter-att",
@@ -3173,27 +3130,16 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             }),
         )]),
         ScriptedTurn::Reply("Sent valid workspace artifacts; blocked sensitive and outside paths."),
-        // Turn 12..13: GuestOncall attempting outbox_send local file -> hard denied
-        ScriptedTurn::ToolCalls(vec![(
-            "guest-outbox-deny",
-            "outbox_send",
-            json!({
-                "level": "urgent",
-                "body": "Guest trying to upload report",
-                "attachments": [{ "name": "report.txt", "path": ws_report_path.to_string_lossy() }]
-            }),
-        )]),
-        ScriptedTurn::Reply("Guest attachment upload rejected."),
-        // Turn 14..15: `channel_thread_context` tool reading historical Feishu messages
+        // Turn 10..11: `channel_thread_context` tool reading historical Feishu messages
         ScriptedTurn::ToolCalls(vec![(
             "read-ctx-1",
             "channel_thread_context",
             json!({ "limit": 5 }),
         )]),
         ScriptedTurn::Reply("Thread history loaded chronologically."),
-        // Turn 16: Post-failed-reload event on gen 1 (still alive!)
+        // Turn 12: Post-failed-reload event on gen 1 (still alive!)
         ScriptedTurn::Reply("Gen 1 stayed alive after failed reload."),
-        // Turn 17: Post-successful-reload event on gen 2 (zero duplicates!)
+        // Turn 13: Post-successful-reload event on gen 2 (zero duplicates!)
         ScriptedTurn::Reply("Gen 2 handled event cleanly without duplicates."),
     ])
     .await;
@@ -3216,12 +3162,6 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
     feishu.register_resource(
         "file_key_owner_report",
         b"OWNER_REPORT_CONTENTS_42\n".to_vec(),
-        "text/plain",
-        Duration::ZERO,
-    );
-    feishu.register_resource(
-        "file_key_secret_log",
-        b"SECRET_STACKTRACE_LINE_999\n".to_vec(),
         "text/plain",
         Duration::ZERO,
     );
@@ -3273,9 +3213,6 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             true,
             1_000,
         )
-        .unwrap();
-    pairing
-        .allow_oncall_group(FEISHU_CHANNEL_ID, "oc_grp_att", "checkout")
         .unwrap();
 
     feishu
@@ -3474,87 +3411,6 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         "Owner LLM request must receive the staged local file path: {req2_owner_file_str}"
     );
 
-    // --- AC #7d: GuestOncall inbound image allowed (via post with @Bot + image) ---
-    let guest_post_event = json!({
-        "schema": "2.0",
-        "header": {
-            "event_id": "ev_guest_img",
-            "event_type": "im.message.receive_v1",
-            "create_time": "1730000012000"
-        },
-        "event": {
-            "sender": {
-                "sender_type": "user",
-                "sender_id": { "open_id": "ou_guest_charlie" }
-            },
-            "message": {
-                "message_id": "om_guest_img_1",
-                "chat_id": "oc_grp_att",
-                "chat_type": "group",
-                "message_type": "post",
-                "create_time": "1730000012000",
-                "mentions": [{
-                    "key": "@_user_1",
-                    "id": { "open_id": feishu.state.bot_open_id },
-                    "name": "PiBot"
-                }],
-                "content": json!({
-                    "content": [
-                        [{ "tag": "at", "user_id": feishu.state.bot_open_id, "user_name": "PiBot" },
-                         { "tag": "text", "text": " check this screenshot" }],
-                        [{ "tag": "img", "image_key": "img_key_red" }]
-                    ]
-                }).to_string()
-            }
-        }
-    });
-    feishu.push_event("m_guest_img", guest_post_event).await;
-    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(10)).await;
-    let req3_str = openai.captured_requests()[3].to_string();
-    assert!(
-        req3_str.contains(&format!("data:image/png;base64,{png_red_b64}")),
-        "GuestOncall must allow staged inbound images for vision inspection"
-    );
-
-    // GuestOncall inbound non-image file attachment must be stripped (no staged path exposed).
-    let guest_file_event = json!({
-        "schema": "2.0",
-        "header": {
-            "event_id": "ev_guest_file",
-            "event_type": "im.message.receive_v1",
-            "create_time": "1730000012500"
-        },
-        "event": {
-            "sender": {
-                "sender_type": "user",
-                "sender_id": { "open_id": "ou_guest_charlie" }
-            },
-            "message": {
-                "message_id": "om_guest_file_1",
-                "chat_id": "oc_grp_att",
-                "chat_type": "group",
-                "message_type": "file",
-                "create_time": "1730000012500",
-                "mentions": [{
-                    "key": "@_user_1",
-                    "id": { "open_id": feishu.state.bot_open_id },
-                    "name": "PiBot"
-                }],
-                "content": json!({
-                    "file_key": "file_key_secret_log",
-                    "file_name": "secret.log"
-                }).to_string()
-            }
-        }
-    });
-    feishu.push_event("m_guest_file", guest_file_event).await;
-    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(10)).await;
-    let req4_str = openai.captured_requests()[4].to_string();
-    assert!(
-        !req4_str.contains("secret.log") && !req4_str.contains("om_guest_file_1"),
-        "GuestOncall must strip non-image local file paths from LLM prompt: {req4_str}"
-    );
-
     // --- AC #8: Threaded outbound image (`POST /im/v1/images` -> card `img`) + follow-up `file` (`reply_in_thread: true`) + security fence ---
     feishu
         .push_event(
@@ -3569,7 +3425,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 6, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(10)).await;
 
     feishu
         .wait_for_rest(Duration::from_secs(5), |st| {
@@ -3637,7 +3493,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
 
     // Verify tool results returned to LLM rejected `.env`, `.ssh/id_rsa`, `auth.json`, and outside `Cargo.toml`.
     let reqs_after_owner_outbox = openai.captured_requests();
-    let dotenv_res = reqs_after_owner_outbox[8]["messages"]
+    let dotenv_res = reqs_after_owner_outbox[6]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3647,7 +3503,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         dotenv_res.contains("denied sensitive path"),
         ".env must be blocked by sensitive denylist: {dotenv_res}"
     );
-    let ssh_res = reqs_after_owner_outbox[9]["messages"]
+    let ssh_res = reqs_after_owner_outbox[7]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3657,7 +3513,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         ssh_res.contains("denied sensitive path"),
         ".ssh/id_rsa must be blocked by sensitive denylist: {ssh_res}"
     );
-    let auth_res = reqs_after_owner_outbox[10]["messages"]
+    let auth_res = reqs_after_owner_outbox[8]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3667,7 +3523,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         auth_res.contains("denied sensitive path"),
         "auth.json must be blocked by sensitive denylist: {auth_res}"
     );
-    let outside_res = reqs_after_owner_outbox[11]["messages"]
+    let outside_res = reqs_after_owner_outbox[9]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3676,44 +3532,6 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
     assert!(
         outside_res.contains("outside allowed attachment roots"),
         "outside-workspace Cargo.toml must be blocked: {outside_res}"
-    );
-
-    // GuestOncall attempting outbox_send with local file -> hard denied (0 extra uploads).
-    let bot_mention = vec![json!({
-        "key": "@_user_1",
-        "id": { "open_id": feishu.state.bot_open_id },
-        "name": "PiBot"
-    })];
-    feishu
-        .push_event(
-            "m_guest_outbox",
-            group_text_event(
-                "ev_guest_outbox",
-                "om_guest_outbox",
-                "oc_grp_att",
-                "ou_guest_charlie",
-                "@_user_1 send me report.txt",
-                bot_mention,
-                None,
-            ),
-        )
-        .await;
-    wait_until_inbox_idle(&ipc, 7, Duration::from_secs(10)).await;
-    let guest_outbox_res = openai.captured_requests()[13]["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .to_string();
-    assert!(
-        guest_outbox_res
-            .contains("guest oncall sessions are not permitted to send local file attachments"),
-        "GuestOncall outbox attachment must be hard-denied: {guest_outbox_res}"
-    );
-    assert_eq!(
-        feishu.state.uploaded_files.lock().unwrap().len(),
-        1,
-        "GuestOncall must never trigger /im/v1/files upload"
     );
 
     // --- AC #9a: `channel_thread_context` tool fetches GET /im/v1/messages chronologically ---
@@ -3730,12 +3548,12 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 8, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(10)).await;
     assert!(
         !feishu.state.im_history_queries.lock().unwrap().is_empty(),
         "channel_thread_context must query GET /open-apis/im/v1/messages"
     );
-    let ctx_tool_result = openai.captured_requests()[15]["messages"]
+    let ctx_tool_result = openai.captured_requests()[11]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3788,7 +3606,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 9, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 6, Duration::from_secs(10)).await;
 
     // Now supply valid gen 2 options -> reload drains & closes gen 1 WS, opens gen 2 WS cleanly!
     *reload_source.lock().unwrap() = Ok(initial_opts);
@@ -3822,7 +3640,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 10, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 7, Duration::from_secs(10)).await;
     assert_eq!(
         openai.request_count(),
         reqs_before_gen2_event + 1,

@@ -6,10 +6,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::pairing::{
-    is_owner_in_conn, is_six_digit_code, oncall_workspace_in_conn, redeem_code_in_tx,
-    require_non_empty,
-};
+use crate::pairing::{is_owner_in_conn, is_six_digit_code, redeem_code_in_tx, require_non_empty};
 use crate::store::classify_sqlite_error;
 use crate::{AccessProfile, DaemonError, DaemonStore, PairingService};
 
@@ -206,33 +203,16 @@ impl DurableInbox {
             let authoritative_owner = is_owner_in_conn(tx, &channel_id, &sender_id)?;
             envelope.sender.is_verified_owner = authoritative_owner;
 
-            let access_profile = if authoritative_owner {
-                AccessProfile::owner()
-            } else {
-                match oncall_workspace_in_conn(tx, &channel_id, &conversation_id)? {
-                    Some(workspace) if matches!(envelope.kind, InboundKind::Prompt { .. }) => {
-                        AccessProfile::guest_oncall(workspace)
-                    }
-                    Some(_) => {
-                        return Ok(AdmitOutcome::Dropped {
-                            reason:
-                                "non-owner sender in allowlisted oncall group may only submit prompts"
-                                    .to_owned(),
-                        });
-                    }
-                    None => {
-                        return Ok(AdmitOutcome::Dropped {
-                            reason: "unpaired or unallowlisted non-owner message dropped"
-                                .to_owned(),
-                        });
-                    }
-                }
-            };
+            if !authoritative_owner {
+                return Ok(AdmitOutcome::Dropped {
+                    reason: "unpaired non-owner message dropped".to_owned(),
+                });
+            }
 
             persist_authorized_envelope_in_tx(
                 tx,
                 envelope,
-                access_profile,
+                AccessProfile::owner(),
                 dedupe_key.as_deref(),
                 now_ms,
             )
@@ -852,77 +832,32 @@ mod tests {
             .complete_claim(&owner_claim.claim_id, 4_100)
             .expect("complete owner claim");
 
-        // 3. After pairing Alice, Mallory spoofing `is_verified_owner: true` in an unallowlisted group is STILL dropped.
-        let unallowlisted_group = ThreadKey::new("feishu", "chat-random-group");
-        let unallowlisted_outcome = inbox
+        // 3. After pairing Alice, Mallory spoofing `is_verified_owner: true` in any group or
+        //    approval callback is STILL dropped.
+        let group_thread = ThreadKey::new("feishu", "chat-random-group");
+        let non_owner_prompt = inbox
             .admit(
-                prompt_envelope(unallowlisted_group, spoofed_sender.clone(), "@bot help"),
+                prompt_envelope(group_thread.clone(), spoofed_sender.clone(), "@bot help"),
                 5_000,
             )
-            .expect("admit unallowlisted group");
-        assert!(matches!(
-            unallowlisted_outcome,
-            AdmitOutcome::Dropped { .. }
-        ));
+            .expect("admit non-owner group prompt");
+        assert!(matches!(non_owner_prompt, AdmitOutcome::Dropped { .. }));
 
-        // 4. Allowlist an oncall group -> non-owner `@` prompt is admitted as `GuestOncall` with `is_verified_owner = false`.
-        pairing
-            .allow_oncall_group("feishu", "chat-payments-oncall", "payments-service")
-            .expect("allow oncall group");
-        let oncall_thread =
-            ThreadKey::thread("feishu", "chat-payments-oncall", "topic-incident-42");
-        let guest_outcome = inbox
-            .admit(
-                prompt_envelope(
-                    oncall_thread.clone(),
-                    ChannelPrincipal::new("user-colleague").with_verified_owner(true),
-                    "@bot why is latency spiking?",
-                ),
-                6_000,
-            )
-            .expect("admit allowlisted oncall guest");
-        assert_eq!(
-            guest_outcome,
-            AdmitOutcome::Queued {
-                receipt_id: guest_outcome.receipt_id().unwrap().to_owned(),
-                access_profile: AccessProfile::GuestOncall {
-                    workspace: "payments-service".to_owned(),
-                },
-                ready_at_ms: 6_000,
-            }
-        );
-
-        // Non-owner in allowlisted oncall group still cannot submit `ApprovalDecision`!
         let spoofed_approval = InboundEnvelope::new(
-            oncall_thread.clone(),
-            ChannelPrincipal::new("user-colleague").with_verified_owner(true),
+            group_thread,
+            spoofed_sender,
             InboundKind::ApprovalDecision {
                 approval_id: "appr-1".to_owned(),
                 decision: ApprovalAction::Approve,
-                actor_id: "user-colleague".to_owned(),
+                actor_id: "user-mallory".to_owned(),
             },
         );
         let approval_outcome = inbox
             .admit(spoofed_approval, 6_100)
-            .expect("admit guest approval");
+            .expect("admit spoofed approval");
         assert!(
             matches!(approval_outcome, AdmitOutcome::Dropped { .. }),
-            "non-owner must not be allowed to submit ApprovalDecision even in allowlisted group"
-        );
-
-        let guest_claim = inbox
-            .claim_next_ready(6_100, 4)
-            .expect("claim guest")
-            .expect("guest claim present");
-        assert_eq!(
-            guest_claim.access_profile,
-            AccessProfile::GuestOncall {
-                workspace: "payments-service".to_owned(),
-            }
-        );
-        assert!(
-            !guest_claim.envelopes[0].sender.is_verified_owner,
-            "spoofed owner flag must be stripped on stored guest envelope"
+            "non-owner must never be allowed to submit ApprovalDecision"
         );
     }
 

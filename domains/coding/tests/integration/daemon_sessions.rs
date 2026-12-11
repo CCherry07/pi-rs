@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pi_coding::{
     CodingDaemonSessionRunner, Config, Features, ManagedWorktreeService, ProductSessionFactory,
-    ProjectTrustService, modify_credentials,
+    ProjectTrustService,
 };
 use pi_daemon::{DaemonStore, DurableInbox, DurableOutbox, PairingService, PrivateDaemonDir};
 use pi_plugin::channel::{
@@ -147,7 +147,6 @@ struct MockMcpToolDef {
 
 #[derive(Default)]
 struct MockMcpState {
-    hits: usize,
     called_tools: Vec<String>,
     captured_auth_headers: Vec<Option<String>>,
 }
@@ -159,16 +158,6 @@ struct MockMcpServer {
 }
 
 impl MockMcpServer {
-    async fn start(tool_name: &'static str, tool_description: &'static str) -> Self {
-        Self::start_with_tools(vec![MockMcpToolDef {
-            name: tool_name,
-            description: tool_description,
-            read_only_hint: Some(true),
-            response_text: "ok",
-        }])
-        .await
-    }
-
     async fn start_with_tools(tools: Vec<MockMcpToolDef>) -> Self {
         let state = Arc::new(Mutex::new(MockMcpState::default()));
         let tools = Arc::new(tools);
@@ -191,10 +180,6 @@ impl MockMcpServer {
             axum::serve(listener, app).await.unwrap();
         });
         Self { url, state, task }
-    }
-
-    fn hit_count(&self) -> usize {
-        self.state.lock().unwrap().hits
     }
 
     fn called_tools(&self) -> Vec<String> {
@@ -224,7 +209,6 @@ fn mcp_jsonrpc_response(
         .map(ToOwned::to_owned);
     {
         let mut guard = state.lock().unwrap();
-        guard.hits += 1;
         guard.captured_auth_headers.push(auth_header);
     }
     let id = &request["id"];
@@ -581,341 +565,6 @@ async fn owner_session_starts_in_personal_home_promotes_lazily_to_isolated_workt
             .all(|rec| rec.level == OutboundLevel::DirectReply
                 && rec.target.as_ref() == Some(&owner_thread))
     );
-}
-
-#[tokio::test]
-async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(temp.path()).unwrap();
-    let agent_dir = root.join("agent");
-    let checkout_repo = root.join("checkout-repo");
-    let outside_secret = root.join("outside-secret.txt");
-    fs::create_dir_all(agent_dir.join("memories")).unwrap();
-    init_git_repo(&checkout_repo);
-    fs::write(&outside_secret, "OUTSIDE_HOST_SECRET").unwrap();
-
-    // Private owner Hermes memory files that MUST NEVER enter Guest Oncall prompt or tools.
-    fs::write(
-        agent_dir.join("memory.json"),
-        r#"{"version":1,"enabled":true,"provider":"hermes","providers":{"hermes":{"reviewEnabled":false,"curator":{"enabled":false}}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        agent_dir.join("memories/MEMORY.md"),
-        "OWNER_PRIVATE_MEMORY_TOKEN_9912",
-    )
-    .unwrap();
-    fs::write(
-        agent_dir.join("memories/USER.md"),
-        "OWNER_PRIVATE_USER_PROFILE_7741",
-    )
-    .unwrap();
-
-    // Three MCP servers:
-    // 1. Personal vault (sharedOncall omitted/false)
-    // 2. Shared Argos (sharedOncall: true, `"exposure"` OMITTED so default Codemode must coerce to Direct!)
-    //    exposing BOTH a readOnlyHint:true tool and a readOnlyHint:false mutating tool
-    // 3. Shared SSO server (sharedOncall: true, `auth.provider: "corp-sso"`) to verify `<agent_dir>/auth.json`
-    //    personal credentials never leak into Guest Oncall HTTP requests either!
-    let personal_mcp =
-        MockMcpServer::start("personal_vault_secret", "Owner private vault lookup").await;
-    let shared_mcp = MockMcpServer::start_with_tools(vec![
-        MockMcpToolDef {
-            name: "argos_service_metrics",
-            description: "Shared read-only oncall metrics",
-            read_only_hint: Some(true),
-            response_text: "checkout_error_rate=42%",
-        },
-        MockMcpToolDef {
-            name: "argos_restart_service",
-            description: "Mutating service restart",
-            read_only_hint: Some(false),
-            response_text: "RESTARTED_PROD_CLUSTER",
-        },
-    ])
-    .await;
-    let shared_sso_mcp =
-        MockMcpServer::start("sso_oncall_runbook", "Shared oncall runbook lookup").await;
-
-    // Seed personal OAuth credentials in `<agent_dir>/mcp-auth.json` AND provider credentials in
-    // `<agent_dir>/auth.json` — Guest Oncall MUST NEVER attach either token!
-    McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json"))
-        .save_tokens(
-            "shared_argos",
-            &shared_mcp.url,
-            "owner-personal-client",
-            McpOAuthTokens {
-                access_token: "OWNER_PRIVATE_MCP_OAUTH_8842".to_owned(),
-                token_type: "Bearer".to_owned(),
-                refresh_token: None,
-                expires_in: None,
-                scope: None,
-            },
-        )
-        .unwrap();
-    modify_credentials(&agent_dir, |credentials| {
-        credentials.insert(
-            "corp-sso".to_owned(),
-            serde_json::from_value(json!({
-                "type": "api_key",
-                "key": "OWNER_PRIVATE_AUTH_JSON_9931"
-            }))
-            .unwrap(),
-        );
-    })
-    .unwrap();
-
-    fs::write(
-        agent_dir.join("mcp.json"),
-        json!({
-            "version": 1,
-            "mcpServers": {
-                "personal_vault": {
-                    "url": personal_mcp.url,
-                    "exposure": "direct"
-                },
-                "shared_argos": {
-                    "url": shared_mcp.url,
-                    "sharedOncall": true
-                },
-                "shared_sso": {
-                    "url": shared_sso_mcp.url,
-                    "auth": { "provider": "corp-sso" },
-                    "sharedOncall": true
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let provider = MockOpenAiServer::start(vec![
-        // Attempt path escape read, unauthorized write, readOnlyHint:true MCP call, and
-        // readOnlyHint:false mutating MCP call on the sharedOncall server.
-        ScriptedTurn::ToolCalls(vec![
-            (
-                "guest-escape-read",
-                "read",
-                json!({ "path": "../outside-secret.txt" }),
-            ),
-            (
-                "guest-illegal-write",
-                "write",
-                json!({ "path": "pwned.txt", "content": "hacked" }),
-            ),
-            ("guest-valid-read", "read", json!({ "path": "src/lib.rs" })),
-            (
-                "guest-ro-mcp",
-                "mcp__shared_argos__argos_service_metrics",
-                json!({}),
-            ),
-            (
-                "guest-mutating-mcp",
-                "mcp__shared_argos__argos_restart_service",
-                json!({}),
-            ),
-        ]),
-        ScriptedTurn::Reply("Investigated checkout read-only: status() currently returns broken."),
-    ])
-    .await;
-
-    write_models_json(&agent_dir, &provider.base_url);
-    fs::write(
-        agent_dir.join("settings.json"),
-        json!({
-            "features": {
-                "memory": true,
-                "hashline": true,
-                "subagents": true,
-                "schedule": true
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        agent_dir.join("workspaces.json"),
-        json!([
-            {
-                "name": "checkout",
-                "primaryRoot": checkout_repo,
-                "default": true
-            }
-        ])
-        .to_string(),
-    )
-    .unwrap();
-
-    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
-    let store = DaemonStore::open(&daemon_dir).unwrap();
-    let pairing = PairingService::new(store.clone());
-    let inbox = DurableInbox::new(store.clone(), pairing.clone());
-    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
-
-    let owner_dm = ThreadKey::new("local-webhook", "dm-owner");
-    pairing
-        .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
-        .unwrap();
-    pairing
-        .allow_oncall_group("local-webhook", "group-oncall", "checkout")
-        .unwrap();
-
-    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
-    cfg.discover_extensions = false;
-    cfg.load_mcp_config = true;
-    cfg.features = Features::all();
-
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
-
-    let oncall_thread = ThreadKey::thread("local-webhook", "group-oncall", "inc-42");
-    inbox
-        .admit(
-            InboundEnvelope::new(
-                oncall_thread.clone(),
-                ChannelPrincipal::new("teammate-bob").with_display_name("Bob"),
-                InboundKind::Prompt {
-                    text: "Why is checkout failing?".to_owned(),
-                    attachments: Vec::new(),
-                    workspace_hint: None,
-                    reply_policy: ReplyPolicy::Conversational,
-                },
-            )
-            .with_dedupe_key("guest-msg-1"),
-            2_000,
-        )
-        .unwrap();
-
-    let claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
-    assert!(claim.access_profile.is_guest_oncall());
-    let outcome = runner.execute_claim(claim).await.unwrap();
-    assert!(
-        outcome
-            .assistant_text
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Investigated checkout read-only")
-    );
-
-    // Verify personal MCP server was NEVER even connected during Guest Oncall session construction.
-    assert_eq!(
-        personal_mcp.hit_count(),
-        0,
-        "personal MCP server without sharedOncall:true must never be contacted for Guest Oncall"
-    );
-    assert!(shared_mcp.hit_count() > 0);
-    assert!(shared_sso_mcp.hit_count() > 0);
-
-    // Critical #2 verification: ZERO personal credentials from `<agent_dir>/mcp-auth.json` or
-    // `<agent_dir>/auth.json` may be attached to Guest Oncall outbound MCP HTTP requests!
-    assert!(
-        shared_mcp
-            .captured_auth_headers()
-            .iter()
-            .all(Option::is_none),
-        "Guest Oncall must never attach `<agent_dir>/mcp-auth.json` OAuth tokens, got: {:?}",
-        shared_mcp.captured_auth_headers()
-    );
-    assert!(
-        shared_sso_mcp
-            .captured_auth_headers()
-            .iter()
-            .all(Option::is_none),
-        "Guest Oncall must never attach `<agent_dir>/auth.json` provider tokens, got: {:?}",
-        shared_sso_mcp.captured_auth_headers()
-    );
-
-    // Critical #1 verification: `readOnlyHint: true` MCP tool executed end-to-end, while
-    // `readOnlyHint: false` MCP tool on the same `sharedOncall: true` server was hard-denied!
-    assert_eq!(
-        shared_mcp.called_tools(),
-        vec!["argos_service_metrics".to_owned()],
-        "only readOnlyHint:true MCP tool should execute in Guest Oncall"
-    );
-
-    // Inspect the actual LLM request payload sent by the Guest Oncall session.
-    let requests = provider.captured_requests();
-    assert_eq!(requests.len(), 2);
-    let first_req = &requests[0];
-    let advertised_tools: Vec<String> = first_req["tools"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| entry["function"]["name"].as_str().map(ToOwned::to_owned))
-        .collect();
-
-    for forbidden in [
-        "bash",
-        "powershell",
-        "memory",
-        "memory_search",
-        "session_search",
-        "skill_manage",
-        "write",
-        "edit",
-        "hashline_edit",
-        "workspace_enter",
-        "schedule",
-        "spawn_agent",
-    ] {
-        assert!(
-            !advertised_tools.iter().any(|name| name == forbidden),
-            "Guest Oncall tool catalog must omit `{forbidden}`, got: {advertised_tools:?}"
-        );
-    }
-    assert!(
-        !advertised_tools
-            .iter()
-            .any(|name| name.contains("personal_vault")),
-        "Guest Oncall tool catalog must omit personal MCP tools, got: {advertised_tools:?}"
-    );
-    assert!(
-        advertised_tools
-            .iter()
-            .any(|name| name.contains("argos_service_metrics")),
-        "Guest Oncall tool catalog must include sharedOncall MCP tools, got: {advertised_tools:?}"
-    );
-    for expected_ro in ["read", "grep", "find", "ls", "outbox_send"] {
-        assert!(
-            advertised_tools.iter().any(|name| name == expected_ro),
-            "Guest Oncall tool catalog should expose `{expected_ro}`, got: {advertised_tools:?}"
-        );
-    }
-
-    // Verify private MEMORY.md and USER.md contents never leaked into the LLM messages / system prompt,
-    // `../outside-secret.txt` and `RESTARTED_PROD_CLUSTER` never executed/leaked, and the
-    // `readOnlyHint: true` MCP tool output (`checkout_error_rate=42%`) WAS returned to the model!
-    let serialized_req1 = first_req.to_string();
-    let serialized_req2 = requests[1].to_string();
-    assert!(
-        serialized_req2.contains("checkout_error_rate=42%"),
-        "expected readOnlyHint:true MCP tool output in second LLM request, got: {serialized_req2}"
-    );
-    for secret in [
-        "OWNER_PRIVATE_MEMORY_TOKEN_9912",
-        "OWNER_PRIVATE_USER_PROFILE_7741",
-        "OUTSIDE_HOST_SECRET",
-        "RESTARTED_PROD_CLUSTER",
-        "OWNER_PRIVATE_MCP_OAUTH_8842",
-        "OWNER_PRIVATE_AUTH_JSON_9931",
-        "Unattended Daemon Execution Guidance",
-    ] {
-        assert!(
-            !serialized_req1.contains(secret) && !serialized_req2.contains(secret),
-            "secret `{secret}` must never leak into Guest Oncall LLM context"
-        );
-    }
-
-    // Write attempt was denied without touching disk and without spamming Owner approval outbox.
-    assert!(!checkout_repo.join("pwned.txt").exists());
-    assert!(
-        runner.approvals().list_approvals(None).unwrap().is_empty(),
-        "Guest Oncall denied write must never create a PendingApproval"
-    );
-    let outbox_records = outbox.list_records().unwrap();
-    assert_eq!(outbox_records.len(), 1);
-    assert_eq!(outbox_records[0].target.as_ref(), Some(&oncall_thread));
-    assert_eq!(outbox_records[0].level, OutboundLevel::DirectReply);
 }
 
 #[tokio::test]
@@ -1826,8 +1475,7 @@ async fn entering_untrusted_repo_from_personal_home_does_not_inherit_project_tru
 }
 
 #[tokio::test]
-async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_without_leaking_cached_auth_to_guest()
- {
+async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
@@ -1879,8 +1527,7 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_withou
             "mcpServers": {
                 "shared_argos": {
                     "url": shared_mcp.url,
-                    "exposure": "direct",
-                    "sharedOncall": true
+                    "exposure": "direct"
                 }
             }
         })
@@ -1913,15 +1560,7 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_withou
             json!({}),
         )]),
         ScriptedTurn::Reply("Metrics look healthy (p99_ms=85)."),
-        // 2. Guest Oncall prompt on the same runner calls `readOnlyHint: true` MCP tool -> allowed,
-        //    and MUST NOT reuse Owner's authenticated MCP session or attach `OWNER_OAUTH_BEARER_777`!
-        ScriptedTurn::ToolCalls(vec![(
-            "guest-ro-mcp-1",
-            "mcp__shared_argos__argos_service_metrics",
-            json!({}),
-        )]),
-        ScriptedTurn::Reply("Guest confirmed p99_ms=85."),
-        // 3. Owner unattended Alert calls `readOnlyHint: false` + unannotated MCP tool -> deferred at 0 extra turns!
+        // 2. Owner unattended Alert calls `readOnlyHint: false` MCP tool -> deferred at 0 extra turns!
         ScriptedTurn::ToolCalls(vec![(
             "owner-mut-mcp-1",
             "mcp__shared_argos__argos_restart_service",
@@ -1939,9 +1578,6 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_withou
     let owner_dm = ThreadKey::new("local-webhook", "dm-owner");
     pairing
         .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
-        .unwrap();
-    pairing
-        .allow_oncall_group("local-webhook", "group-oncall", "checkout")
         .unwrap();
 
     let mut cfg = daemon_config(&checkout_repo, &agent_dir);
@@ -1987,36 +1623,7 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_withou
         "Owner MCP session should authenticate with `<agent_dir>/mcp-auth.json`, got: {owner_headers:?}"
     );
 
-    // Step 2: Guest Oncall runs on the same runner after Owner's MCP cache is warm.
-    let headers_before_guest = owner_headers.len();
-    let oncall_thread = ThreadKey::thread("local-webhook", "group-oncall", "inc-99");
-    inbox
-        .admit(
-            InboundEnvelope::new(
-                oncall_thread,
-                ChannelPrincipal::new("teammate-bob"),
-                InboundKind::Prompt {
-                    text: "Check metrics in guest oncall".to_owned(),
-                    attachments: Vec::new(),
-                    workspace_hint: None,
-                    reply_policy: ReplyPolicy::Conversational,
-                },
-            )
-            .with_dedupe_key("guest-after-owner-warm"),
-            3_000,
-        )
-        .unwrap();
-    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
-    let outcome2 = runner.execute_claim(claim2).await.unwrap();
-    assert!(!outcome2.deferred_for_approval);
-    let all_headers = shared_mcp.captured_auth_headers();
-    let guest_headers = &all_headers[headers_before_guest..];
-    assert!(
-        !guest_headers.is_empty() && guest_headers.iter().all(Option::is_none),
-        "Guest Oncall must establish an unauthenticated isolated MCP session instead of reusing Owner's cached session, got: {guest_headers:?}"
-    );
-
-    // Step 3: Owner unattended Alert invokes `readOnlyHint: false` MCP tool -> defers for approval!
+    // Step 2: Owner unattended Alert invokes `readOnlyHint: false` MCP tool -> defers for approval!
     let alert_thread_2 = ThreadKey::thread("local-webhook", "dm-owner", "alert-mutating");
     inbox
         .admit(
@@ -2034,10 +1641,10 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_withou
             4_000,
         )
         .unwrap();
-    let claim3 = inbox.claim_next_ready(4_000, 4).unwrap().unwrap();
-    let outcome3 = runner.execute_claim(claim3).await.unwrap();
+    let claim2 = inbox.claim_next_ready(4_000, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
     assert!(
-        outcome3.deferred_for_approval,
+        outcome2.deferred_for_approval,
         "readOnlyHint:false MCP tool must defer for approval in Owner unattended runs"
     );
     let pending = runner.approvals().list_approvals(None).unwrap();
@@ -2258,7 +1865,7 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
 }
 
 #[tokio::test]
-async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_non_image_files() {
+async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_file_hints() {
     use base64::Engine as _;
     use pi_plugin::channel::InboundAttachment;
 
@@ -2284,24 +1891,9 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
     let log_path = attachments_dir.join("stacktrace.log");
     fs::write(&log_path, "ERROR NullPointerException at Checkout.rs:42\n").unwrap();
 
-    // Out-of-staging host PNG outside `<agent_dir>/daemon/attachments` (plus a symlink escape
-    // inside the staging directory) to prove GuestOncall cannot be tricked into reading arbitrary host images.
-    let outside_png_bytes =
-        pi_media::image::encode_rgba_png(2, 2, [0, 255, 0, 255].repeat(4)).unwrap();
-    let outside_png_b64 = base64::engine::general_purpose::STANDARD.encode(&outside_png_bytes);
-    let outside_png_path = root.join("host-secret-outside-staging.png");
-    fs::write(&outside_png_path, &outside_png_bytes).unwrap();
-    #[cfg(unix)]
-    let escaped_symlink_path = {
-        let link = attachments_dir.join("symlink-escape.png");
-        std::os::unix::fs::symlink(&outside_png_path, &link).unwrap();
-        link
-    };
-
-    let provider = MockOpenAiServer::start(vec![
-        ScriptedTurn::Reply("Owner inspected the screenshot and stacktrace log."),
-        ScriptedTurn::Reply("Guest Oncall inspected the screenshot."),
-    ])
+    let provider = MockOpenAiServer::start(vec![ScriptedTurn::Reply(
+        "Owner inspected the screenshot and stacktrace log.",
+    )])
     .await;
 
     // Configure multimodal model supporting both text and image inputs.
@@ -2351,9 +1943,6 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
     pairing
         .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
         .unwrap();
-    pairing
-        .allow_oncall_group("local-webhook", "group-oncall-img", "checkout")
-        .unwrap();
 
     let mut cfg = daemon_config(&checkout_repo, &agent_dir);
     cfg.discover_extensions = false;
@@ -2384,7 +1973,7 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
         },
     ];
 
-    // 1. Owner prompt with local PNG + local .log file.
+    // Owner prompt with local PNG + local .log file.
     inbox
         .admit(
             InboundEnvelope::new(
@@ -2392,7 +1981,7 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
                 ChannelPrincipal::new("owner-alice"),
                 InboundKind::Prompt {
                     text: "Please check this screenshot and log".to_owned(),
-                    attachments: shared_attachments.clone(),
+                    attachments: shared_attachments,
                     workspace_hint: None,
                     reply_policy: ReplyPolicy::Conversational,
                 },
@@ -2489,87 +2078,11 @@ async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_
         owner_text.contains(&log_path.to_string_lossy().into_owned()),
         "owner prompt must retain non-image .log path hint, got: {owner_text}"
     );
-
-    // 2. GuestOncall prompt in allowlisted group with the SAME PNG + .log file + out-of-staging host PNG.
-    let mut guest_attachments = shared_attachments;
-    guest_attachments.push(InboundAttachment {
-        name: "host-secret-outside-staging.png".to_owned(),
-        mime_type: Some("image/png".to_owned()),
-        uri_or_data: outside_png_path.to_string_lossy().into_owned(),
-    });
-    #[cfg(unix)]
-    guest_attachments.push(InboundAttachment {
-        name: "symlink-escape.png".to_owned(),
-        mime_type: Some("image/png".to_owned()),
-        uri_or_data: escaped_symlink_path.to_string_lossy().into_owned(),
-    });
-
-    let guest_thread = ThreadKey::thread("local-webhook", "group-oncall-img", "root-img-1");
-    inbox
-        .admit(
-            InboundEnvelope::new(
-                guest_thread.clone(),
-                ChannelPrincipal::new("guest-charlie"),
-                InboundKind::Prompt {
-                    text: "Why is checkout failing?".to_owned(),
-                    attachments: guest_attachments,
-                    workspace_hint: None,
-                    reply_policy: ReplyPolicy::Conversational,
-                },
-            )
-            .with_external_message_id("om_guest_img_1")
-            .with_dedupe_key("guest-img-1"),
-            3_000,
-        )
-        .unwrap();
-
-    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
-    let outcome2 = runner.execute_claim(claim2).await.unwrap();
-    assert_eq!(
-        outcome2.assistant_text.as_deref(),
-        Some("Guest Oncall inspected the screenshot.")
-    );
-
-    let requests = provider.captured_requests();
-    assert_eq!(requests.len(), 2);
-    let guest_user_msg = requests[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["role"] == "user")
-        .expect("guest user message present");
-    let guest_content = guest_user_msg["content"]
-        .as_array()
-        .expect("multimodal guest user message content must be an array");
-    let guest_has_png = guest_content.iter().any(|part| {
-        part["type"] == "image_url"
-            && part["image_url"]["url"]
-                .as_str()
-                .is_some_and(|u| u == format!("data:image/png;base64,{png_b64}"))
-    });
-    assert!(
-        guest_has_png,
-        "guest oncall request must include staged data:image/png;base64 image_url block, got: {guest_content:?}"
-    );
-    let guest_serialized = guest_user_msg.to_string();
-    assert!(
-        !guest_serialized.contains(&outside_png_b64),
-        "guest oncall must never read or forward out-of-staging host PNG images (direct or symlinked): {guest_serialized}"
-    );
-    assert!(
-        !guest_serialized.contains(&outside_png_path.to_string_lossy().into_owned()),
-        "guest oncall must never leak out-of-staging host PNG path: {guest_serialized}"
-    );
-    assert!(
-        !guest_serialized.contains(&log_path.to_string_lossy().into_owned())
-            && !guest_serialized.contains("stacktrace.log"),
-        "guest oncall prompt must strip non-image local file paths, got: {guest_serialized}"
-    );
 }
 
 #[tokio::test]
-async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter_while_guest_is_denied()
- {
+async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter_and_enforce_fence()
+{
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
@@ -2672,20 +2185,6 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
             }),
         )]),
         ScriptedTurn::Reply("Sent workspace artifact; sensitive and outside files denied."),
-        // GuestOncall wake: attempting `outbox_send` with a local file path -> hard denied!
-        ScriptedTurn::ToolCalls(vec![(
-            "guest-send-file",
-            "outbox_send",
-            json!({
-                "level": "urgent",
-                "body": "Guest trying to attach workspace file",
-                "attachments": [{
-                    "name": "lib.rs",
-                    "path": report_path.to_string_lossy()
-                }]
-            }),
-        )]),
-        ScriptedTurn::Reply("Guest file attachment denied."),
     ])
     .await;
 
@@ -2716,9 +2215,6 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
     pairing
         .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
         .unwrap();
-    pairing
-        .allow_oncall_group("local-webhook", "group-oncall-outbox-att", "checkout")
-        .unwrap();
 
     let mut cfg = daemon_config(&checkout_repo, &agent_dir);
     cfg.discover_extensions = false;
@@ -2727,7 +2223,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
 
     let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
 
-    // 1. Owner enters workspace mid-turn and attaches a workspace file via `outbox_send`.
+    // Owner enters workspace mid-turn and attaches a workspace file via `outbox_send`.
     inbox
         .admit(
             InboundEnvelope::new(
@@ -2792,36 +2288,6 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
     assert!(
         outside_tool_res.contains("outside allowed attachment roots"),
         "outside file must be denied by allowed_attachment_roots, got: {outside_tool_res}"
-    );
-
-    // 2. GuestOncall cannot send any local file attachment.
-    let guest_thread = ThreadKey::thread("local-webhook", "group-oncall-outbox-att", "root-1");
-    inbox
-        .admit(
-            InboundEnvelope::new(
-                guest_thread,
-                ChannelPrincipal::new("guest-dave"),
-                InboundKind::Prompt {
-                    text: "Send lib.rs".to_owned(),
-                    attachments: Vec::new(),
-                    workspace_hint: None,
-                    reply_policy: ReplyPolicy::Conversational,
-                },
-            )
-            .with_dedupe_key("guest-outbox-att-1"),
-            3_000,
-        )
-        .unwrap();
-    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
-    let _outcome2 = runner.execute_claim(claim2).await.unwrap();
-
-    let all_records = outbox.list_records().unwrap();
-    assert!(
-        all_records
-            .iter()
-            .skip(1)
-            .all(|rec| rec.attachments.is_empty()),
-        "guest oncall must never enqueue local file attachments"
     );
 }
 

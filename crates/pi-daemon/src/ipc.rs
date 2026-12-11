@@ -48,25 +48,6 @@ pub struct OwnerPairingEntry {
     pub paired_at_ms: i64,
 }
 
-/// Allowlisted shared Oncall group entry reported by [`DaemonPairReport`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OncallGroupEntry {
-    pub channel_id: String,
-    pub conversation_id: String,
-    pub workspace: String,
-    pub updated_at_ms: i64,
-}
-
-/// Specification for allowlisting a shared Oncall group via [`IpcRequest::Pair`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OncallGroupSpec {
-    pub channel_id: String,
-    pub conversation_id: String,
-    pub workspace: String,
-}
-
 /// Point-in-time health and queue summary returned by [`IpcRequest::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,8 +100,6 @@ pub struct DaemonPairReport {
     pub default_owner_route: Option<ThreadKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_pairings: Vec<OwnerPairingEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub oncall_groups: Vec<OncallGroupEntry>,
 }
 
 /// Domain-neutral managed Git worktree descriptor returned over `daemon.sock`.
@@ -153,7 +132,6 @@ pub struct DaemonSessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub session_jsonl_path: PathBuf,
-    pub is_guest_oncall: bool,
     pub is_running: bool,
     pub in_memory: bool,
     pub pending_approvals: usize,
@@ -458,8 +436,6 @@ pub enum IpcRequest {
         channel_id: Option<String>,
         #[serde(default)]
         list: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        oncall_group: Option<OncallGroupSpec>,
     },
     Approve {
         approval_id: String,
@@ -852,16 +828,8 @@ impl DaemonIpcClient {
         &self,
         channel_id: Option<String>,
         list: bool,
-        oncall_group: Option<OncallGroupSpec>,
     ) -> Result<DaemonPairReport, DaemonError> {
-        match self
-            .request(&IpcRequest::Pair {
-                channel_id,
-                list,
-                oncall_group,
-            })
-            .await?
-        {
+        match self.request(&IpcRequest::Pair { channel_id, list }).await? {
             IpcResponse::Paired { report } => Ok(*report),
             other => Err(DaemonError::InvalidInput(format!(
                 "unexpected IPC response for Pair: {other:?}"
@@ -1203,7 +1171,6 @@ mod tests {
                 worktree_path: Some(PathBuf::from("/tmp/wt")),
                 branch: Some("pi/sess-rec".to_owned()),
                 session_jsonl_path: PathBuf::from("/tmp/sess-recovered-1.jsonl"),
-                is_guest_oncall: false,
                 is_running: false,
                 in_memory: true,
                 pending_approvals: 0,
@@ -1486,10 +1453,7 @@ mod tests {
         assert_eq!(reloaded.active_channels, vec!["local-webhook"]);
 
         // 3. Pair, ListSessions, SubscribeSession (Snapshot + LiveEvent + clean detach), Steer, Interrupt, ReleaseSessionLease.
-        let paired = client
-            .pair(Some("feishu".to_owned()), false, None)
-            .await
-            .unwrap();
+        let paired = client.pair(Some("feishu".to_owned()), false).await.unwrap();
         assert_eq!(paired.issued_code.as_deref().map(str::len), Some(6));
 
         let sessions = client.list_sessions().await.unwrap();
@@ -2594,7 +2558,7 @@ mod tests {
             .expect("webhook listening");
 
         let pair_report = client
-            .pair(Some("local-webhook".to_owned()), false, None)
+            .pair(Some("local-webhook".to_owned()), false)
             .await
             .expect("issue 6-digit pairing code");
         let code = pair_report

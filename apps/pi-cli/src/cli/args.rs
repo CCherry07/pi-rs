@@ -366,19 +366,13 @@ pub(crate) enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Issue a 6-digit owner pairing code, list pairings, or allowlist a shared Oncall group.
+    /// Issue a 6-digit owner pairing code or list existing owner pairings.
     Pair {
         /// Channel identifier (e.g. `feishu`, `local-webhook`). Omit with `--list` to inspect pairings.
         channel_id: Option<String>,
-        /// List existing owner pairings and allowlisted Oncall groups without issuing a code.
+        /// List existing owner pairings without issuing a code.
         #[arg(long)]
         list: bool,
-        /// Allowlist a group conversation ID for shared read-only Guest Oncall access.
-        #[arg(long, value_name = "CONVERSATION_ID", requires = "workspace")]
-        oncall_group: Option<String>,
-        /// Workspace preset name bound to `--oncall-group`.
-        #[arg(long, value_name = "WORKSPACE")]
-        workspace: Option<String>,
         /// Render pairing output as machine-readable JSON.
         #[arg(long)]
         json: bool,

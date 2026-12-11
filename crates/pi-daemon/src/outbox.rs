@@ -534,14 +534,11 @@ impl RunOutboxContext {
                 InboundKind::Prompt { .. } | InboundKind::ApprovalDecision { .. }
             )
         });
-        let workspace = match &claim.access_profile {
-            AccessProfile::GuestOncall { workspace } => Some(workspace.clone()),
-            AccessProfile::Owner { .. } => claim
-                .envelopes
-                .iter()
-                .rev()
-                .find_map(|env| env.kind.workspace_hint().map(str::to_owned)),
-        };
+        let workspace = claim
+            .envelopes
+            .iter()
+            .rev()
+            .find_map(|env| env.kind.workspace_hint().map(str::to_owned));
         let reply_to_message_id = claim
             .envelopes
             .iter()
@@ -598,11 +595,6 @@ impl RunOutboxContext {
     }
 
     pub fn with_access_profile(mut self, access_profile: AccessProfile) -> Self {
-        if let AccessProfile::GuestOncall { ref workspace } = access_profile
-            && self.workspace.is_none()
-        {
-            self.workspace = Some(workspace.clone());
-        }
         self.access_profile = access_profile;
         self
     }
@@ -1625,92 +1617,31 @@ fn enforce_and_populate_run_context(
     run_ctx: &RunOutboxContext,
     request: &mut OutboxEnqueueRequest,
 ) -> Result<(), DaemonError> {
-    match run_ctx.access_profile() {
-        AccessProfile::GuestOncall {
-            workspace: allowed_workspace,
-        } => {
-            let Some(guest_thread) = run_ctx.source_thread() else {
-                return Err(DaemonError::InvalidInput(
-                    "guest oncall session requires a bound source thread for outbox delivery"
-                        .to_owned(),
-                ));
-            };
-            match run_ctx.target() {
-                OutboxTarget::DefaultOwner => {
-                    return Err(DaemonError::InvalidInput(
-                        "guest oncall session cannot route outbox messages to default_owner_route"
-                            .to_owned(),
-                    ));
-                }
-                OutboxTarget::Thread { thread } if thread != guest_thread => {
-                    return Err(DaemonError::InvalidInput(
-                        "guest oncall session target thread does not match bound source thread"
-                            .to_owned(),
-                    ));
-                }
-                OutboxTarget::Thread { .. } => {}
-            }
-
-            match &request.target {
-                OutboxTarget::DefaultOwner => {
-                    return Err(DaemonError::InvalidInput(
-                        "guest oncall session cannot target default_owner_route".to_owned(),
-                    ));
-                }
-                OutboxTarget::Thread { thread } if thread != guest_thread => {
-                    return Err(DaemonError::InvalidInput(
-                        "guest oncall session cannot route outbox messages outside its bound thread"
-                            .to_owned(),
-                    ));
-                }
-                OutboxTarget::Thread { .. } => {
-                    request.target = OutboxTarget::thread(guest_thread.clone());
-                }
-            }
-
-            if let Some(requested_ws) = clean_opt_string(request.workspace.take())
-                && requested_ws != *allowed_workspace
-            {
-                return Err(DaemonError::InvalidInput(format!(
-                    "guest oncall session is restricted to workspace {allowed_workspace:?} (got {requested_ws:?})"
-                )));
-            }
-            if !request.attachments.is_empty() {
-                return Err(DaemonError::InvalidInput(
-                    "guest oncall session is not permitted to attach local files to outbox deliveries"
-                        .to_owned(),
-                ));
-            }
-            request.workspace = Some(allowed_workspace.clone());
+    if matches!(request.target, OutboxTarget::DefaultOwner)
+        && !matches!(run_ctx.target(), OutboxTarget::DefaultOwner)
+    {
+        request.target = run_ctx.target().clone();
+    }
+    if request.workspace.is_none() {
+        request.workspace = run_ctx.workspace().map(str::to_owned);
+    }
+    if !request.attachments.is_empty() {
+        if request.attachments.len() > MAX_OUTBOUND_ATTACHMENTS {
+            return Err(DaemonError::InvalidInput(format!(
+                "outbox delivery accepts at most {MAX_OUTBOUND_ATTACHMENTS} attachments (got {})",
+                request.attachments.len()
+            )));
         }
-        AccessProfile::Owner { .. } => {
-            if matches!(request.target, OutboxTarget::DefaultOwner)
-                && !matches!(run_ctx.target(), OutboxTarget::DefaultOwner)
-            {
-                request.target = run_ctx.target().clone();
-            }
-            if request.workspace.is_none() {
-                request.workspace = run_ctx.workspace().map(str::to_owned);
-            }
-            if !request.attachments.is_empty() {
-                if request.attachments.len() > MAX_OUTBOUND_ATTACHMENTS {
-                    return Err(DaemonError::InvalidInput(format!(
-                        "outbox delivery accepts at most {MAX_OUTBOUND_ATTACHMENTS} attachments (got {})",
-                        request.attachments.len()
-                    )));
-                }
-                let mut validated = Vec::with_capacity(request.attachments.len());
-                for attachment in &request.attachments {
-                    validated.push(validate_outbound_attachment_path(
-                        &attachment.path,
-                        &attachment.name,
-                        run_ctx.allowed_attachment_roots(),
-                        run_ctx.agent_dir(),
-                    )?);
-                }
-                request.attachments = validated;
-            }
+        let mut validated = Vec::with_capacity(request.attachments.len());
+        for attachment in &request.attachments {
+            validated.push(validate_outbound_attachment_path(
+                &attachment.path,
+                &attachment.name,
+                run_ctx.allowed_attachment_roots(),
+                run_ctx.agent_dir(),
+            )?);
         }
+        request.attachments = validated;
     }
 
     if request.reply_to_message_id.is_none() {

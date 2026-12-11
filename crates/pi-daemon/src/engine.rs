@@ -952,25 +952,14 @@ async fn dispatch_ipc_request(
             })
         }
         IpcRequest::Stop => Ok(IpcResponse::Stopping),
-        IpcRequest::Pair {
-            channel_id,
-            list,
-            oncall_group,
-        } => {
+        IpcRequest::Pair { channel_id, list } => {
             let mut issued_code = None;
             let mut expires_at_ms = None;
-            let mut target_channel = channel_id
+            let target_channel = channel_id
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
 
-            if let Some(spec) = oncall_group {
-                state.pairing.allow_oncall_group(
-                    &spec.channel_id,
-                    &spec.conversation_id,
-                    &spec.workspace,
-                )?;
-                target_channel = Some(spec.channel_id);
-            } else if !list {
+            if !list {
                 let ch = target_channel.as_deref().ok_or_else(|| {
                     DaemonError::InvalidInput(
                         "channel_id is required to issue a 6-digit pairing code (or pass --list)"
@@ -988,7 +977,6 @@ async fn dispatch_ipc_request(
                 expires_at_ms,
                 default_owner_route: state.pairing.default_owner_route()?,
                 owner_pairings: state.pairing.list_owner_pairings()?,
-                oncall_groups: state.pairing.list_oncall_groups()?,
             };
             Ok(IpcResponse::Paired {
                 report: Box::new(report),

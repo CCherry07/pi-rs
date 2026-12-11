@@ -541,12 +541,6 @@ impl Tool for OutboxSendTool {
                             .to_owned(),
                     ));
                 };
-                if run_ctx.access_profile().is_guest_oncall() {
-                    return Err(ToolError::Execution(
-                        "guest oncall sessions are not permitted to send local file attachments via outbox_send"
-                            .to_owned(),
-                    ));
-                }
                 let validated = validate_outbound_attachment_path(
                     raw_path,
                     &attachment.name,
@@ -780,8 +774,7 @@ impl Tool for ChannelThreadContextTool {
         let bound_thread = env_run_ctx
             .and_then(RunOutboxContext::source_thread)
             .or(self.default_thread.as_ref());
-        let must_lock = self.lock_to_bound_thread
-            || env_run_ctx.is_some_and(|ctx| ctx.access_profile().is_guest_oncall());
+        let must_lock = self.lock_to_bound_thread;
 
         let has_override =
             args.channel_id.is_some() || args.conversation_id.is_some() || args.thread_id.is_some();
@@ -895,12 +888,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        AccessProfile, DaemonStore, LocalWebhookChannelPlugin, LocalWebhookOptions, PairingService,
+        DaemonStore, LocalWebhookChannelPlugin, LocalWebhookOptions, PairingService,
         PrivateDaemonDir,
     };
 
     #[tokio::test]
-    async fn outbox_send_and_channel_thread_context_tools_roundtrip_and_isolate_guest_threads() {
+    async fn outbox_send_and_channel_thread_context_tools_roundtrip_and_respect_thread_lock() {
         let sandbox = tempfile::tempdir().expect("create tempdir");
         let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
         let store = DaemonStore::open(&dir).expect("open store");
@@ -923,13 +916,13 @@ mod tests {
         );
         let driver = Arc::new(ChannelPluginDriver::new(vec![webhook]).expect("build driver"));
 
-        let guest_ctx = RunOutboxContext::conversational(oncall_thread.clone())
-            .with_access_profile(AccessProfile::guest_oncall("svc-checkout"));
-        let ctx_tool = ChannelThreadContextTool::new(Arc::clone(&driver));
+        let locked_ctx = RunOutboxContext::conversational(oncall_thread.clone());
+        let ctx_tool =
+            ChannelThreadContextTool::new(Arc::clone(&driver)).with_locked_thread(oncall_thread);
 
         let (_abort, signal) = AbortHandle::new();
         let tool_ctx = ToolContext::standalone(signal.clone())
-            .with_env(Environment::empty().with_extension(guest_ctx.clone()));
+            .with_env(Environment::empty().with_extension(locked_ctx.clone()));
         let (updates, _rx) = ToolUpdateSink::channel();
         let ok_args =
             pi_core::json::parse_raw_value(&serde_json::to_vec(&json!({ "limit": 5 })).unwrap())
@@ -942,9 +935,9 @@ mod tests {
         let rendered = format!("{:?}", history_res.content);
         assert!(rendered.contains("Checkout service is throwing 502s since 10:12"));
 
-        // GuestOncall attempting to read a different conversation's history must be denied.
+        // When locked to bound thread, attempting to read a different conversation's history must be denied.
         let tool_ctx_cross = ToolContext::standalone(signal.clone())
-            .with_env(Environment::empty().with_extension(guest_ctx.clone()));
+            .with_env(Environment::empty().with_extension(locked_ctx));
         let (updates2, _rx2) = ToolUpdateSink::channel();
         let cross_args = pi_core::json::parse_raw_value(
             &serde_json::to_vec(&json!({
@@ -964,7 +957,7 @@ mod tests {
             .await;
         assert!(
             denied.is_err(),
-            "GuestOncall must not read thread context outside its bound thread"
+            "locked channel_thread_context must not read thread context outside its bound thread"
         );
 
         // Pair owner's private DM as `default_owner_route`.
@@ -976,7 +969,7 @@ mod tests {
 
         let send_tool = OutboxSendTool::new(outbox.clone());
 
-        // 1. Owner background run calling `OutboxSendTool` routes to `default_owner_route` with attachments.
+        // Owner background run calling `OutboxSendTool` routes to `default_owner_route` with attachments.
         let owner_ctx = RunOutboxContext::silent_unless_actionable()
             .with_workspace("svc-checkout")
             .with_now_ms(2_000);
@@ -998,7 +991,7 @@ mod tests {
         .unwrap();
         let owner_res = send_tool
             .execute(
-                ToolContext::standalone(signal.clone())
+                ToolContext::standalone(signal)
                     .with_env(Environment::empty().with_extension(owner_ctx.clone())),
                 ToolCallId::from("send-owner-1"),
                 owner_send_args,
@@ -1009,106 +1002,14 @@ mod tests {
         assert!(!owner_res.is_error);
         assert_eq!(owner_ctx.explicit_send_count(), 1);
 
-        // 2. GuestOncall calling `OutboxSendTool` without `workspace` clamps workspace to `"svc-checkout"`
-        //    and routes strictly to `oncall_thread` (never `owner_dm`).
-        let (guest_updates, _guest_rx) = ToolUpdateSink::channel();
-        let guest_ok_args = pi_core::json::parse_raw_value(
-            &serde_json::to_vec(&json!({
-                "level": "digest",
-                "body": "Investigated read-only logs for checkout."
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let guest_send_res = send_tool
-            .execute(
-                ToolContext::standalone(signal.clone())
-                    .with_env(Environment::empty().with_extension(guest_ctx.clone())),
-                ToolCallId::from("send-guest-1"),
-                guest_ok_args,
-                guest_updates,
-            )
-            .await
-            .expect("guest outbox_send on own thread");
-        assert!(!guest_send_res.is_error);
-
         let records = outbox.list_records().expect("list records");
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 1);
         assert_eq!(records[0].target.as_ref(), Some(&owner_dm));
         assert!(records[0].body.contains("diff-summary"));
-        assert_eq!(records[1].target.as_ref(), Some(&oncall_thread));
-        assert_eq!(records[1].workspace.as_deref(), Some("svc-checkout"));
-
-        // 3. GuestOncall passing a mismatched `workspace` must be rejected.
-        let (guest_bad_updates, _guest_bad_rx) = ToolUpdateSink::channel();
-        let guest_mismatched_ws = pi_core::json::parse_raw_value(
-            &serde_json::to_vec(&json!({
-                "level": "urgent",
-                "body": "Spoofing another workspace ledger",
-                "workspace": "private-billing-repo"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let ws_err = send_tool
-            .execute(
-                ToolContext::standalone(signal)
-                    .with_env(Environment::empty().with_extension(guest_ctx.clone())),
-                ToolCallId::from("send-guest-bad-ws"),
-                guest_mismatched_ws,
-                guest_bad_updates,
-            )
-            .await;
-        assert!(
-            ws_err.is_err(),
-            "GuestOncall must not spoof a mismatched workspace via outbox_send"
-        );
-
-        // 4. GuestOncall targeting `DefaultOwner` (no bound thread) or another thread via `enqueue_for_run` must be rejected.
-        let unbound_guest = RunOutboxContext::silent_unless_actionable()
-            .with_access_profile(AccessProfile::guest_oncall("svc-checkout"));
-        assert!(
-            outbox
-                .enqueue_for_run(
-                    &unbound_guest,
-                    OutboxEnqueueRequest::to_default_owner(OutboundLevel::Urgent, "leak to owner"),
-                    3_000,
-                )
-                .is_err(),
-            "GuestOncall without bound source_thread must never route to default_owner_route"
-        );
-        assert!(
-            outbox
-                .enqueue_for_run(
-                    &guest_ctx,
-                    OutboxEnqueueRequest::to_default_owner(
-                        OutboundLevel::Urgent,
-                        "default_owner_route injection from bound guest"
-                    ),
-                    3_050,
-                )
-                .is_err(),
-            "GuestOncall must not route outbox messages to DefaultOwner even when source_thread is present"
-        );
-        assert!(
-            outbox
-                .enqueue_for_run(
-                    &guest_ctx,
-                    OutboxEnqueueRequest::to_thread(
-                        owner_dm,
-                        OutboundLevel::Urgent,
-                        "cross-thread injection"
-                    ),
-                    3_100,
-                )
-                .is_err(),
-            "GuestOncall must not route outbox messages to another thread"
-        );
     }
 
     #[tokio::test]
-    async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks_and_guest_oncall()
-    {
+    async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks() {
         use pi_plugin::channel::{OutboundAttachment, OutboundAttachmentKind};
         use std::io::Write;
 
@@ -1140,48 +1041,7 @@ mod tests {
         let send_tool = OutboxSendTool::new(outbox.clone());
         let (_abort, signal) = AbortHandle::new();
 
-        // 1. GuestOncall calling outbox_send with any attachment `path` must hard-deny with
-        //    Err(ToolError::Execution(..)) and insert 0 outbox_items rows.
-        let oncall_thread = ThreadKey::thread("local-webhook", "group-oncall", "topic-1");
-        let guest_ctx = RunOutboxContext::conversational(oncall_thread)
-            .with_access_profile(AccessProfile::guest_oncall("svc-checkout"))
-            .with_allowed_attachment_roots(vec![ws_root.clone()])
-            .with_agent_dir(agent_dir.clone())
-            .with_now_ms(2_000);
-        let (guest_updates, _guest_rx) = ToolUpdateSink::channel();
-        let guest_args = pi_core::json::parse_raw_value(
-            &serde_json::to_vec(&json!({
-                "level": "digest",
-                "body": "Trying to attach workspace screenshot from guest session",
-                "attachments": [{
-                    "name": "a.png",
-                    "path": valid_png.to_string_lossy()
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let guest_err = send_tool
-            .execute(
-                ToolContext::standalone(signal.clone())
-                    .with_env(Environment::empty().with_extension(guest_ctx)),
-                ToolCallId::from("guest-attach-1"),
-                guest_args,
-                guest_updates,
-            )
-            .await
-            .expect_err("GuestOncall must not send file attachments");
-        assert!(
-            matches!(guest_err, ToolError::Execution(_)),
-            "expected ToolError::Execution for GuestOncall attachment denial, got: {guest_err:?}"
-        );
-        assert_eq!(
-            outbox.list_records().expect("list records").len(),
-            0,
-            "denied GuestOncall send must insert 0 outbox_items rows"
-        );
-
-        // 2. Owner passing symlink escapes, sensitive files, empty file, oversized image/file,
+        // 1. Owner passing symlink escapes, sensitive files, empty file, oversized image/file,
         //    or 9 attachments must all fail closed with 0 outbox_items rows inserted.
         let owner_ctx = RunOutboxContext::conversational(owner_dm.clone())
             .with_allowed_attachment_roots(vec![ws_root.clone()])
@@ -1435,32 +1295,6 @@ mod tests {
                 )
                 .is_err(),
             "Owner with empty allowed_attachment_roots must fail closed"
-        );
-
-        // Verify GuestOncall calling enqueue_for_run directly with attachments also fails closed.
-        let direct_guest_ctx =
-            RunOutboxContext::conversational(ThreadKey::thread("local-webhook", "g", "t"))
-                .with_access_profile(AccessProfile::guest_oncall("svc-checkout"))
-                .with_allowed_attachment_roots(vec![ws_root.clone()]);
-        assert!(
-            outbox
-                .enqueue_for_run(
-                    &direct_guest_ctx,
-                    OutboxEnqueueRequest::to_thread(
-                        ThreadKey::thread("local-webhook", "g", "t"),
-                        OutboundLevel::Digest,
-                        "direct guest attach",
-                    )
-                    .with_attachments(vec![OutboundAttachment {
-                        name: "chart.png".to_owned(),
-                        path: valid_png.to_string_lossy().into_owned(),
-                        mime_type: Some("image/png".to_owned()),
-                        kind: OutboundAttachmentKind::Image,
-                    }]),
-                    2_160,
-                )
-                .is_err(),
-            "GuestOncall calling enqueue_for_run directly with attachments must fail closed"
         );
 
         // 3. Owner sending a valid PNG + valid text file inside allowed roots succeeds,

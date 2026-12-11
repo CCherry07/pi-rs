@@ -1072,8 +1072,7 @@ registry formats.
 ## Always-On daemon and Feishu channel
 
 `pi daemon` runs a single-owner background coding agent with SQLite-backed durable Inbox/Outbox,
-0-token deferred tool approvals, isolated Git worktrees, `GuestOncall` read-only group sandboxing,
-and live terminal takeover (`pi attach`).
+0-token deferred tool approvals, isolated Git worktrees, and live terminal takeover (`pi attach`).
 
 ### Configure Feishu / Lark (`channels.json` or environment variables)
 
@@ -1148,8 +1147,7 @@ or escalate `defaultMode`):
   - `plan`: strict read-only inspection (denies all mutations without prompting).
   - `dont-ask`: fail-closed non-interactive mode (denies anything not pre-authorized).
   - `bypass` *(legacy alias: `trust-owner`)*: skips prompts on direct Owner turns while still
-    enforcing explicit `deny` rules, clamping background wakes to `auto`, and preserving
-    `GuestOncall` isolation.
+    enforcing explicit `deny` rules and clamping background wakes to `auto`.
 - **Remembering rules from Feishu / CLI:** Safe deferred calls include a **"📌 记住规则"** button
   (or `pi approve <id> --remember`) that atomically appends the narrow rule (such as
   `Bash(cargo test *)` or `mcp__feishu__create_doc`) to `~/.pi/agent/settings.json`
@@ -1193,9 +1191,6 @@ pi daemon status
 
 # Issue a 6-digit owner pairing code, then send the code to the bot in a Feishu DM
 pi daemon pair feishu
-
-# Optionally allowlist an Oncall group (non-owner @Bot messages run in read-only GuestOncall mode)
-pi daemon pair feishu --oncall-group oc_xxxxxxxxxxxx --workspace my-service
 
 # Atomically reload channels.json (invalid configs roll back leaving the prior WS connection alive)
 pi daemon reload

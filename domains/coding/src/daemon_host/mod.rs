@@ -51,8 +51,7 @@ use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin, claim_due_jobs};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacePathGuard, WorkspacesDocument,
-    resolve_preset_cwd, resolve_preset_instructions, resolve_preset_spec,
-    workspace_preset_metadata,
+    resolve_preset_cwd,
 };
 use pi_plugin_write::WritePlugin;
 use pi_session_jsonl::JsonlSessionRepo;
@@ -70,8 +69,8 @@ pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, Workspac
 pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 use workspace_tool::{
-    DaemonSessionState, DaemonWorkspaceState, evaluate_repo_resource_trust,
-    merge_allowlisted_commands, read_persisted_workspace_state,
+    DaemonSessionState, DaemonWorkspaceState, merge_allowlisted_commands,
+    read_persisted_workspace_state,
 };
 use worktrees::{ensure_private_dir, short_hex_hash};
 
@@ -261,7 +260,6 @@ pub struct ActiveDaemonSessionInfo {
     pub active_cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_workspace: Option<String>,
-    pub is_guest_oncall: bool,
     pub is_idle: bool,
     pub idle_for_ms: u64,
 }
@@ -287,7 +285,6 @@ struct PersistedThreadBinding {
     thread: ThreadKey,
     session_id: String,
     jsonl_path: PathBuf,
-    is_guest_oncall: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -560,13 +557,8 @@ impl Plugin for DaemonSessionPlugin {
 
         // 2. Register `channel_thread_context` when a `ChannelPluginDriver` is attached.
         if let Some(ref driver) = self.channel_driver {
-            let raw_ctx_tool = if self.state.is_guest_oncall {
-                ChannelThreadContextTool::new(Arc::clone(driver))
-                    .with_locked_thread(self.bound_thread.clone())
-            } else {
-                ChannelThreadContextTool::new(Arc::clone(driver))
-                    .with_default_thread(self.bound_thread.clone())
-            };
+            let raw_ctx_tool = ChannelThreadContextTool::new(Arc::clone(driver))
+                .with_default_thread(self.bound_thread.clone());
             let ctx_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
                 Arc::new(raw_ctx_tool),
                 Arc::clone(&self.state),
@@ -575,15 +567,13 @@ impl Plugin for DaemonSessionPlugin {
             context.register_tool(ctx_tool)?;
         }
 
-        // 3. Register `workspace_enter` ONLY for Owner sessions (omitted in Guest Oncall).
-        if !self.state.is_guest_oncall {
-            let enter_tool: Arc<dyn Tool> = Arc::new(WorkspaceEnterTool::new(
-                Arc::clone(&self.state),
-                self.worktrees.clone(),
-                Arc::clone(&self.extra_presets),
-            ));
-            context.register_tool(enter_tool)?;
-        }
+        // 3. Register `workspace_enter`.
+        let enter_tool: Arc<dyn Tool> = Arc::new(WorkspaceEnterTool::new(
+            Arc::clone(&self.state),
+            self.worktrees.clone(),
+            Arc::clone(&self.extra_presets),
+        ));
+        context.register_tool(enter_tool)?;
 
         // 4. Override builtin filesystem & shell tools with `DaemonBoundTool` wrappers so mid-turn
         //    `workspace_enter` promotions immediately rebind `cwd` / `WorkspaceSnapshot`, enforce
@@ -595,17 +585,13 @@ impl Plugin for DaemonSessionPlugin {
             Arc::new(ConfiguredGrepPlugin::new(self.has_hashline)),
             Arc::new(FindPlugin),
             Arc::new(LsPlugin),
+            Arc::new(WritePlugin),
+            Arc::new(EditPlugin),
+            Arc::new(ConfiguredBashPlugin::new(self.bash_options.clone())),
+            Arc::new(PowerShellPlugin),
         ];
-        if !self.state.is_guest_oncall {
-            builtin_plugins.push(Arc::new(WritePlugin));
-            builtin_plugins.push(Arc::new(EditPlugin));
-            builtin_plugins.push(Arc::new(ConfiguredBashPlugin::new(
-                self.bash_options.clone(),
-            )));
-            builtin_plugins.push(Arc::new(PowerShellPlugin));
-            if self.has_hashline {
-                builtin_plugins.push(Arc::new(HashlineEditPlugin));
-            }
+        if self.has_hashline {
+            builtin_plugins.push(Arc::new(HashlineEditPlugin));
         }
         let (_driver, builtin_registries) =
             RegistriesBuilder::new().register_plugins(builtin_plugins)?;
@@ -615,17 +601,13 @@ impl Plugin for DaemonSessionPlugin {
             ("grep", PathArgMode::OptionalDefaultCwd),
             ("find", PathArgMode::OptionalDefaultCwd),
             ("ls", PathArgMode::OptionalDefaultCwd),
+            ("write", PathArgMode::MutatingRequired),
+            ("edit", PathArgMode::MutatingRequired),
+            ("bash", PathArgMode::None),
+            ("powershell", PathArgMode::None),
         ];
-        if !self.state.is_guest_oncall {
-            override_specs.extend([
-                ("write", PathArgMode::MutatingRequired),
-                ("edit", PathArgMode::MutatingRequired),
-                ("bash", PathArgMode::None),
-                ("powershell", PathArgMode::None),
-            ]);
-            if self.has_hashline {
-                override_specs.push(("hashline_edit", PathArgMode::MutatingRequired));
-            }
+        if self.has_hashline {
+            override_specs.push(("hashline_edit", PathArgMode::MutatingRequired));
         }
 
         for (tool_name, path_mode) in override_specs {
@@ -638,7 +620,7 @@ impl Plugin for DaemonSessionPlugin {
             }
         }
 
-        if !self.state.is_guest_oncall && self.has_schedule {
+        if self.has_schedule {
             let dyn_schedule = DaemonDynamicScheduleTool::new(Arc::clone(&self.state))?;
             context.register_tool_override(Arc::new(DaemonBoundTool::new(
                 Arc::new(dyn_schedule),
@@ -669,23 +651,19 @@ impl Plugin for DaemonSessionPlugin {
 
         let mut sections = Vec::new();
 
-        // 0. For Owner daemon sessions, guide tool choice toward direct read-only tools so
-        //    routine inspection does not needlessly trip unattended `codemode` approvals.
-        if !self.state.is_guest_oncall {
-            sections.push(
-                "## Unattended Daemon Execution Guidance\n\
-                 - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
-                 - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
-                 - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
-                    .to_owned(),
-            );
-        }
+        // 0. Guide tool choice toward direct read-only tools so routine inspection does not
+        //    needlessly trip unattended `codemode` approvals.
+        sections.push(
+            "## Unattended Daemon Execution Guidance\n\
+             - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
+             - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
+             - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
+                .to_owned(),
+        );
 
-        // 1. If an Owner session has promoted into a repository via `workspace_enter`, inject
+        // 1. If the session has promoted into a repository via `workspace_enter`, inject
         //    the live entered working directory, branch, and repository instructions per run.
-        if !self.state.is_guest_oncall
-            && let Some(ref ws_name) = ws_state.workspace_name
-        {
+        if let Some(ref ws_name) = ws_state.workspace_name {
             let mode_label = match ws_state.mode {
                 Some(WorkspaceEnterMode::IsolatedWorktree) => "isolated_worktree",
                 Some(WorkspaceEnterMode::ReadOnly) | None => "read_only",
@@ -839,7 +817,7 @@ impl Plugin for DaemonLiveApprovalGatePlugin {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode;
-        if !self.state.is_guest_oncall && mode == Some(WorkspaceEnterMode::ReadOnly) {
+        if mode == Some(WorkspaceEnterMode::ReadOnly) {
             // In `read_only` mode, mutating file tools are synchronously blocked by
             // `DaemonSessionPlugin` rather than deferred for approval; exclude them from
             // sibling deferral lookahead so earlier read tools do not set `terminate = true`.
@@ -881,7 +859,6 @@ struct CachedDaemonSession {
     session: PiSession,
     state: Arc<DaemonSessionState>,
     jsonl_path: PathBuf,
-    is_guest_oncall: bool,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
@@ -889,8 +866,8 @@ struct CachedDaemonSession {
 }
 
 /// Coding-domain daemon session runner executing [`InboxClaim`]s against `idle_ttl`-cached
-/// [`PiSession`]s with lazy `workspace_enter` worktrees, Guest Oncall sandboxing, and native-only
-/// JavaScript extension fallback.
+/// [`PiSession`]s with lazy `workspace_enter` worktrees and native-only JavaScript extension
+/// fallback.
 pub struct CodingDaemonSessionRunner {
     base_config: Config,
     owner_config: Config,
@@ -905,7 +882,6 @@ pub struct CodingDaemonSessionRunner {
     approvals: ApprovalService,
     worktrees: ManagedWorktreeService,
     owner_manager: MultiSessionManager,
-    guest_manager: MultiSessionManager,
     idle_ttl: Duration,
     timer_ticker: Option<GlobalTimerTicker>,
     channel_driver: Option<Arc<ChannelPluginDriver>>,
@@ -971,15 +947,6 @@ impl CodingDaemonSessionRunner {
             owner_config.clone(),
             project_trust.clone(),
             settings.clone(),
-            false,
-            None,
-            None,
-        );
-        let guest_manager = build_manager(
-            owner_config.clone(),
-            project_trust.clone(),
-            settings.clone(),
-            true,
             None,
             None,
         );
@@ -1008,7 +975,6 @@ impl CodingDaemonSessionRunner {
             approvals,
             worktrees,
             owner_manager,
-            guest_manager,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
             timer_ticker: None,
             channel_driver: None,
@@ -1127,15 +1093,6 @@ impl CodingDaemonSessionRunner {
             self.owner_config.clone(),
             self.project_trust.clone(),
             self.settings.clone(),
-            false,
-            self.js_plugin_host.clone(),
-            self.mcp_oauth_host.clone(),
-        );
-        self.guest_manager = build_manager(
-            self.owner_config.clone(),
-            self.project_trust.clone(),
-            self.settings.clone(),
-            true,
             self.js_plugin_host.clone(),
             self.mcp_oauth_host.clone(),
         );
@@ -1206,7 +1163,6 @@ impl CodingDaemonSessionRunner {
                         .or_else(|| Some(entry.jsonl_path.clone())),
                     active_cwd: entry.state.active_cwd(),
                     active_workspace: entry.state.active_workspace_name(),
-                    is_guest_oncall: entry.is_guest_oncall,
                     is_idle: current.is_idle(),
                     idle_for_ms: u64::try_from(
                         now.saturating_duration_since(entry.last_active_at)
@@ -1245,12 +1201,7 @@ impl CodingDaemonSessionRunner {
 
         let mut evicted = 0;
         for entry in to_evict {
-            let manager = if entry.is_guest_oncall {
-                &self.guest_manager
-            } else {
-                &self.owner_manager
-            };
-            let _ = manager.close_session(&entry.session).await;
+            let _ = self.owner_manager.close_session(&entry.session).await;
             evicted += 1;
         }
         evicted
@@ -1267,12 +1218,7 @@ impl CodingDaemonSessionRunner {
         let Some(entry) = removed else {
             return false;
         };
-        let manager = if entry.is_guest_oncall {
-            &self.guest_manager
-        } else {
-            &self.owner_manager
-        };
-        let _ = manager.close_session(&entry.session).await;
+        let _ = self.owner_manager.close_session(&entry.session).await;
         true
     }
 
@@ -1325,20 +1271,20 @@ impl CodingDaemonSessionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(thread.clone(), canonical.clone());
-        self.record_thread_binding(thread, &doc.header.id, &canonical, false);
+        self.record_thread_binding(thread, &doc.header.id, &canonical);
         Ok(doc.header.id)
     }
 
-    /// Gracefully closes all cached daemon sessions across Owner and Guest Oncall managers.
+    /// Gracefully closes all cached daemon sessions.
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        let owner_res = self.owner_manager.shutdown().await;
-        let guest_res = self.guest_manager.shutdown().await;
-        owner_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-        guest_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        self.owner_manager
+            .shutdown()
+            .await
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         Ok(())
     }
 
@@ -1447,7 +1393,6 @@ impl CodingDaemonSessionRunner {
         // exact target session thread (supporting both same-thread and cross-thread Owner DM approvals).
         let mut target_thread = claim.thread.clone();
         let mut target_access_profile = claim.access_profile.clone();
-        let is_guest_oncall_claim = claim.access_profile.is_guest_oncall();
         let claim_reply_to_message_id = claim.envelopes.iter().rev().find_map(|env| {
             env.external_message_id
                 .as_deref()
@@ -1455,11 +1400,6 @@ impl CodingDaemonSessionRunner {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
-        let attachments_staging_root = self
-            .base_config
-            .agent_dir
-            .join("daemon")
-            .join("attachments");
         let mut run_ctx = RunOutboxContext::from_claim(claim).with_now_ms(now_ms);
         let mut prompt_sections = Vec::new();
         let mut inbound_images: Vec<ImageContent> = Vec::new();
@@ -1503,12 +1443,7 @@ impl CodingDaemonSessionRunner {
                     prompt_sections.push(resume_prompt_for_approval_resolution(&resolution));
                 }
                 _ => {
-                    let (rendered, mut images) = render_inbound_envelope(
-                        envelope,
-                        is_guest_oncall_claim,
-                        &attachments_staging_root,
-                    )
-                    .await;
+                    let (rendered, mut images) = render_inbound_envelope(envelope).await;
                     prompt_sections.push(rendered);
                     inbound_images.append(&mut images);
                 }
@@ -1521,20 +1456,16 @@ impl CodingDaemonSessionRunner {
         {
             run_ctx = run_ctx.with_reply_to_message_id(msg_id.clone());
         }
-        if target_access_profile.is_guest_oncall() {
-            run_ctx = run_ctx.with_allowed_attachment_roots(Vec::new());
-        } else {
-            run_ctx = run_ctx
-                .with_allowed_attachment_roots(vec![
-                    self.home_dir.clone(),
-                    self.base_config
-                        .agent_dir
-                        .join("daemon")
-                        .join("attachments"),
-                    std::env::temp_dir(),
-                ])
-                .with_agent_dir(self.base_config.agent_dir.clone());
-        }
+        run_ctx = run_ctx
+            .with_allowed_attachment_roots(vec![
+                self.home_dir.clone(),
+                self.base_config
+                    .agent_dir
+                    .join("daemon")
+                    .join("attachments"),
+                std::env::temp_dir(),
+            ])
+            .with_agent_dir(self.base_config.agent_dir.clone());
 
         if claim.envelopes.len() > 1
             && claim
@@ -1558,13 +1489,9 @@ impl CodingDaemonSessionRunner {
             )
             .await?;
 
-        if cached.is_guest_oncall || target_access_profile.is_guest_oncall() {
-            run_ctx = run_ctx.with_allowed_attachment_roots(Vec::new());
-        } else {
-            run_ctx = run_ctx
-                .with_allowed_attachment_roots(cached.state.allowed_attachment_roots())
-                .with_agent_dir(self.base_config.agent_dir.clone());
-        }
+        run_ctx = run_ctx
+            .with_allowed_attachment_roots(cached.state.allowed_attachment_roots())
+            .with_agent_dir(self.base_config.agent_dir.clone());
 
         cached.state.set_background_wake(use_subagent_origin);
         cached
@@ -1706,12 +1633,7 @@ impl CodingDaemonSessionRunner {
         )?;
 
         cached.state.set_run_context(None, chain_depth);
-        self.touch_cached_session(
-            &target_thread,
-            &session_id,
-            &cached.jsonl_path,
-            cached.is_guest_oncall,
-        );
+        self.touch_cached_session(&target_thread, &session_id, &cached.jsonl_path);
 
         let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {
             cached
@@ -1780,80 +1702,40 @@ impl CodingDaemonSessionRunner {
             .as_ref()
             .map(|entry| Arc::clone(&entry.diagnostics_reported));
         if let Some(evicted) = stale_origin_entry {
-            let manager = if evicted.is_guest_oncall {
-                &self.guest_manager
-            } else {
-                &self.owner_manager
-            };
-            let _ = manager.close_session(&evicted.session).await;
+            let _ = self.owner_manager.close_session(&evicted.session).await;
         }
 
-        let is_guest_oncall = access_profile.is_guest_oncall();
         let jsonl_path = self.jsonl_path_for_thread(thread);
-        let state_sidecar_path =
-            (!is_guest_oncall).then(|| self.workspace_sidecar_path_for_thread(thread));
+        let state_sidecar_path = Some(self.workspace_sidecar_path_for_thread(thread));
 
-        let (initial_ws_state, initial_profile, guest_preset_spec) = match access_profile {
-            AccessProfile::GuestOncall { workspace } => {
-                let preset = self.resolve_workspace_preset(workspace)?;
-                let spec = resolve_preset_spec(&preset, &self.base_config.agent_dir)
-                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
-                let (instr, _) = resolve_preset_instructions(&preset, &self.base_config.agent_dir);
-                let ws_state = DaemonWorkspaceState {
-                    workspace_name: Some(preset.name.clone()),
-                    mode: Some(WorkspaceEnterMode::ReadOnly),
-                    snapshot: spec.clone().snapshot(),
-                    confine_to_roots: true,
-                    worktree: None,
-                    workspace_instructions: instr,
-                    context_files: Vec::new(),
-                };
-                (
-                    ws_state,
-                    AccessProfile::guest_oncall(preset.name.clone()),
-                    Some((preset.name, spec)),
-                )
-            }
-            AccessProfile::Owner {
-                in_isolated_worktree,
-                allowlisted_build_commands,
-                ..
-            } => {
-                let merged_allowlist = merge_allowlisted_commands(
-                    &self.base_allowlisted_build_commands,
-                    allowlisted_build_commands,
-                );
-                let ws_state = DaemonWorkspaceState {
-                    workspace_name: None,
-                    mode: None,
-                    snapshot: WorkspaceSpec::from_cwd(&self.home_dir).snapshot(),
-                    confine_to_roots: false,
-                    worktree: None,
-                    workspace_instructions: None,
-                    context_files: Vec::new(),
-                };
-                (
-                    ws_state,
-                    AccessProfile::Owner {
-                        in_isolated_worktree: *in_isolated_worktree,
-                        allowlisted_build_commands: merged_allowlist,
-                        is_background_wake: use_subagent_origin,
-                    },
-                    None,
-                )
-            }
+        let AccessProfile::Owner {
+            in_isolated_worktree,
+            allowlisted_build_commands,
+            ..
+        } = access_profile;
+        let merged_allowlist = merge_allowlisted_commands(
+            &self.base_allowlisted_build_commands,
+            allowlisted_build_commands,
+        );
+        let initial_ws_state = DaemonWorkspaceState {
+            workspace_name: None,
+            mode: None,
+            snapshot: WorkspaceSpec::from_cwd(&self.home_dir).snapshot(),
+            confine_to_roots: false,
+            worktree: None,
+            workspace_instructions: None,
+            context_files: Vec::new(),
         };
-
-        let initial_project_trusted = if is_guest_oncall {
-            evaluate_repo_resource_trust(&self.project_trust, initial_ws_state.snapshot.cwd())
-        } else {
-            false
+        let initial_profile = AccessProfile::Owner {
+            in_isolated_worktree: *in_isolated_worktree,
+            allowlisted_build_commands: merged_allowlist,
+            is_background_wake: use_subagent_origin,
         };
 
         let state = Arc::new(DaemonSessionState::new(
             self.base_config.agent_dir.clone(),
             self.project_trust.clone(),
-            initial_project_trusted,
+            false,
             initial_ws_state,
             initial_profile,
             self.base_allowlisted_build_commands.clone(),
@@ -1870,14 +1752,8 @@ impl CodingDaemonSessionRunner {
         let overlay =
             self.build_generation_overlay(thread.clone(), Arc::clone(&state), use_subagent_origin);
 
-        let manager = if is_guest_oncall {
-            &self.guest_manager
-        } else {
-            &self.owner_manager
-        };
-
         let session = if jsonl_path.exists() {
-            manager
+            self.owner_manager
                 .open_session(
                     &jsonl_path,
                     OpenSessionOptions {
@@ -1887,18 +1763,11 @@ impl CodingDaemonSessionRunner {
                 .await
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
         } else {
-            let mut create_opts = jsonl_session_options(&jsonl_path).overlay(overlay);
-            if let Some((preset_name, guest_spec)) = guest_preset_spec {
-                create_opts = create_opts
-                    .with_workspace(&guest_spec)
-                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
-                    .metadata(workspace_preset_metadata(&preset_name, true));
-            } else {
-                create_opts = create_opts
-                    .with_cwd(&self.home_dir)
-                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
-            }
-            manager
+            let create_opts = jsonl_session_options(&jsonl_path)
+                .overlay(overlay)
+                .with_cwd(&self.home_dir)
+                .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+            self.owner_manager
                 .create_session(create_opts)
                 .await
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
@@ -1906,14 +1775,13 @@ impl CodingDaemonSessionRunner {
 
         let session_id = session.id();
         state.set_session_id_hint(session_id.clone());
-        self.record_thread_binding(thread, &session_id, &jsonl_path, is_guest_oncall);
+        self.record_thread_binding(thread, &session_id, &jsonl_path);
 
         let entry = CachedDaemonSession {
             thread: thread.clone(),
             session,
             state,
             jsonl_path,
-            is_guest_oncall,
             use_subagent_origin,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
@@ -1944,8 +1812,8 @@ impl CodingDaemonSessionRunner {
         let effective_settings = settings_snapshot.effective();
         let effective_features = self.owner_config.effective_features(effective_settings);
         let auto_resize_images = effective_settings.images.auto_resize;
-        let has_hashline = !state.is_guest_oncall && effective_features.hashline;
-        let has_schedule = !state.is_guest_oncall && effective_features.schedule;
+        let has_hashline = effective_features.hashline;
+        let has_schedule = effective_features.schedule;
         let bash_options = BashToolOptions::new(
             effective_settings
                 .shell_path
@@ -2013,33 +1881,6 @@ impl CodingDaemonSessionRunner {
                     state: Arc::clone(&state_for_approval_gate),
                 })
             })
-    }
-
-    fn resolve_workspace_preset(
-        &self,
-        requested: &str,
-    ) -> Result<NamedWorkspacePreset, DaemonError> {
-        let name = requested.trim();
-        if let Some(preset) = self.extra_presets.get(name) {
-            return Ok(preset.clone());
-        }
-        if name == "default"
-            && let Some(preset) = self.extra_presets.values().find(|entry| entry.default)
-        {
-            return Ok(preset.clone());
-        }
-        let path = self.base_config.agent_dir.join(WORKSPACES_FILE_NAME);
-        let doc = WorkspacesDocument::load_file(&path)
-            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
-            .ok_or_else(|| {
-                DaemonError::InvalidInput(format!(
-                    "workspace {name:?} requested, but {} does not exist",
-                    path.display()
-                ))
-            })?;
-        doc.resolve(name)
-            .cloned()
-            .map_err(|err| DaemonError::InvalidInput(err.to_string()))
     }
 
     fn resolve_adoptable_session_path(
@@ -2127,13 +1968,7 @@ impl CodingDaemonSessionRunner {
             .join(format!("{}.thread.json", self.thread_file_stem(thread)))
     }
 
-    fn record_thread_binding(
-        &self,
-        thread: &ThreadKey,
-        session_id: &str,
-        jsonl_path: &Path,
-        is_guest_oncall: bool,
-    ) {
+    fn record_thread_binding(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
         if !session_id.trim().is_empty() {
             self.session_id_to_thread
                 .lock()
@@ -2144,7 +1979,6 @@ impl CodingDaemonSessionRunner {
             thread: thread.clone(),
             session_id: session_id.to_owned(),
             jsonl_path: jsonl_path.to_path_buf(),
-            is_guest_oncall,
         };
         let path = self.thread_binding_path_for_thread(thread);
         if let Ok(bytes) = serde_json::to_vec_pretty(&binding)
@@ -2196,13 +2030,7 @@ impl CodingDaemonSessionRunner {
         }
     }
 
-    fn touch_cached_session(
-        &self,
-        thread: &ThreadKey,
-        session_id: &str,
-        jsonl_path: &Path,
-        is_guest_oncall: bool,
-    ) {
+    fn touch_cached_session(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
         if let Some(entry) = self
             .cache
             .lock()
@@ -2211,7 +2039,7 @@ impl CodingDaemonSessionRunner {
         {
             entry.last_active_at = Instant::now();
         }
-        self.record_thread_binding(thread, session_id, jsonl_path, is_guest_oncall);
+        self.record_thread_binding(thread, session_id, jsonl_path);
     }
 }
 
@@ -2219,18 +2047,16 @@ fn build_manager(
     config: Config,
     project_trust: ProjectTrustService,
     settings: SettingsManager,
-    guest_oncall_sandbox: bool,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
 ) -> MultiSessionManager {
     let mut factory = ProductSessionFactory::new(config, project_trust, settings)
         .with_daemon_native_only(true)
-        .with_daemon_guest_oncall_sandbox(guest_oncall_sandbox)
         .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
     if let Some(host) = js_plugin_host {
         factory = factory.with_js_plugin_host(host);
     }
-    if !guest_oncall_sandbox && let Some(oauth) = mcp_oauth_host {
+    if let Some(oauth) = mcp_oauth_host {
         factory = factory.with_mcp_oauth_host(oauth);
     }
     MultiSessionManager::new(factory)
@@ -2271,11 +2097,7 @@ fn is_background_timer_or_alert_claim(claim: &InboxClaim) -> bool {
 
 const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
 
-async fn render_inbound_envelope(
-    envelope: &InboundEnvelope,
-    is_guest_oncall: bool,
-    attachments_staging_root: &Path,
-) -> (String, Vec<ImageContent>) {
+async fn render_inbound_envelope(envelope: &InboundEnvelope) -> (String, Vec<ImageContent>) {
     match &envelope.kind {
         InboundKind::Prompt {
             text,
@@ -2284,13 +2106,7 @@ async fn render_inbound_envelope(
             ..
         } => {
             let mut out = text.clone();
-            let images = process_prompt_attachments(
-                &mut out,
-                attachments,
-                is_guest_oncall,
-                attachments_staging_root,
-            )
-            .await;
+            let images = process_prompt_attachments(&mut out, attachments).await;
             if let Some(ws) = workspace_hint
                 .as_deref()
                 .map(str::trim)
@@ -2398,16 +2214,13 @@ fn resolve_local_attachment_path(uri_or_data: &str) -> Option<PathBuf> {
 async fn process_prompt_attachments(
     out: &mut String,
     attachments: &[InboundAttachment],
-    is_guest_oncall: bool,
-    attachments_staging_root: &Path,
 ) -> Vec<ImageContent> {
     if attachments.is_empty() {
         return Vec::new();
     }
     let attachments_owned = attachments.to_vec();
-    let staging_root = attachments_staging_root.to_path_buf();
     let (images, image_notes, file_hints) = tokio::task::spawn_blocking(move || {
-        process_prompt_attachments_blocking(&attachments_owned, is_guest_oncall, &staging_root)
+        process_prompt_attachments_blocking(&attachments_owned)
     })
     .await
     .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
@@ -2419,7 +2232,7 @@ async fn process_prompt_attachments(
         out.push_str(&note);
     }
 
-    if !is_guest_oncall && !file_hints.is_empty() {
+    if !file_hints.is_empty() {
         out.push_str("\n\nAttachments:");
         for line in file_hints {
             out.push('\n');
@@ -2432,18 +2245,11 @@ async fn process_prompt_attachments(
 
 fn process_prompt_attachments_blocking(
     attachments: &[InboundAttachment],
-    is_guest_oncall: bool,
-    attachments_staging_root: &Path,
 ) -> (Vec<ImageContent>, Vec<String>, Vec<String>) {
     let mut images = Vec::new();
     let mut image_notes = Vec::new();
     let mut file_hints = Vec::new();
     let policy = ImagePolicy::default();
-    let canonical_staging_root = if is_guest_oncall {
-        fs::canonicalize(attachments_staging_root).ok()
-    } else {
-        None
-    };
 
     for att in attachments {
         let declared_image = att
@@ -2452,40 +2258,17 @@ fn process_prompt_attachments_blocking(
             .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"));
 
         if let Some(local_path) = resolve_local_attachment_path(&att.uri_or_data) {
-            // For `GuestOncall`, fail closed unless the canonicalized path resides strictly inside
-            // canonicalized `<agent_dir>/daemon/attachments/` so a crafted payload or symlink can
-            // never read arbitrary host image files.
-            let allowed_read_path = if is_guest_oncall {
-                match (
-                    canonical_staging_root.as_ref(),
-                    fs::canonicalize(&local_path).ok(),
-                ) {
-                    (Some(staging_root), Some(canonical))
-                        if canonical.starts_with(staging_root) =>
-                    {
-                        Some(canonical)
-                    }
-                    _ => None,
-                }
-            } else {
-                Some(local_path)
-            };
-
-            let maybe_image_bytes = if let Some(ref read_path) = allowed_read_path {
-                let meta = fs::metadata(read_path).ok();
-                let is_readable_regular_file = meta.as_ref().is_some_and(|m| {
-                    m.is_file() && m.len() > 0 && m.len() <= MAX_INBOUND_IMAGE_READ_BYTES
-                });
-                if is_readable_regular_file {
-                    if declared_image {
-                        fs::read(read_path).ok()
-                    } else if att.mime_type.is_none() {
-                        fs::read(read_path)
-                            .ok()
-                            .filter(|bytes| detect_mime_type(bytes).is_some())
-                    } else {
-                        None
-                    }
+            let meta = fs::metadata(&local_path).ok();
+            let is_readable_regular_file = meta.as_ref().is_some_and(|m| {
+                m.is_file() && m.len() > 0 && m.len() <= MAX_INBOUND_IMAGE_READ_BYTES
+            });
+            let maybe_image_bytes = if is_readable_regular_file {
+                if declared_image {
+                    fs::read(&local_path).ok()
+                } else if att.mime_type.is_none() {
+                    fs::read(&local_path)
+                        .ok()
+                        .filter(|bytes| detect_mime_type(bytes).is_some())
                 } else {
                     None
                 }
@@ -2502,48 +2285,30 @@ fn process_prompt_attachments_blocking(
                         }
                     }
                     Err(err) => {
-                        if is_guest_oncall {
-                            image_notes.push(format!(
-                                "[Image attachment `{}` could not be loaded]",
-                                att.name
-                            ));
-                        } else {
-                            image_notes.push(format!(
-                                "[Image attachment `{}` could not be processed: {err}]",
-                                att.name
-                            ));
-                        }
+                        image_notes.push(format!(
+                            "[Image attachment `{}` could not be processed: {err}]",
+                            att.name
+                        ));
                     }
                 }
                 continue;
             }
 
             if declared_image {
-                if is_guest_oncall {
-                    image_notes.push(format!(
-                        "[Image attachment `{}` could not be loaded]",
-                        att.name
-                    ));
-                } else {
-                    image_notes.push(format!(
-                        "[Image attachment `{}` could not be read from local file]",
-                        att.name
-                    ));
-                }
+                image_notes.push(format!(
+                    "[Image attachment `{}` could not be read from local file]",
+                    att.name
+                ));
                 continue;
             }
         }
 
-        // Non-image attachments: expose read-only local path hints ONLY for Owner.
-        // GuestOncall strictly strips/ignores non-image local file paths.
-        if !is_guest_oncall {
-            let mime = att
-                .mime_type
-                .as_deref()
-                .map(|m| format!(" ({m})"))
-                .unwrap_or_default();
-            file_hints.push(format!("- {}{}: {}", att.name, mime, att.uri_or_data));
-        }
+        let mime = att
+            .mime_type
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        file_hints.push(format!("- {}{}: {}", att.name, mime, att.uri_or_data));
     }
 
     (images, image_notes, file_hints)

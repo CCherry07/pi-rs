@@ -67,8 +67,6 @@ pub struct ProductSessionFactory {
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     mcp_auth: pi_plugin_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
-    guest_mcp_auth: pi_plugin_mcp::McpClientAuth,
-    guest_mcp_sessions: McpSessionCache,
     session_bindings: Vec<SessionBinding>,
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
@@ -76,7 +74,6 @@ pub struct ProductSessionFactory {
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
     daemon_native_only: bool,
-    guest_oncall_sandbox: bool,
     js_fallback_warned: Arc<AtomicBool>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
@@ -99,8 +96,6 @@ impl ProductSessionFactory {
             mcp_oauth_host: None,
             mcp_auth,
             mcp_sessions: McpSessionCache::default(),
-            guest_mcp_auth: pi_plugin_mcp::McpClientAuth::default(),
-            guest_mcp_sessions: McpSessionCache::default(),
             session_bindings: Vec::new(),
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
@@ -108,7 +103,6 @@ impl ProductSessionFactory {
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
             daemon_native_only: false,
-            guest_oncall_sandbox: false,
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
@@ -123,20 +117,8 @@ impl ProductSessionFactory {
         self
     }
 
-    pub(crate) fn with_daemon_guest_oncall_sandbox(mut self, enabled: bool) -> Self {
-        self.guest_oncall_sandbox = enabled;
-        if enabled {
-            self.mcp_auth = pi_plugin_mcp::McpClientAuth::default();
-            self.mcp_sessions = McpSessionCache::default();
-            self.mcp_oauth_host = None;
-        }
-        self
-    }
-
     pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
-        if !self.guest_oncall_sandbox {
-            self.mcp_oauth_host = Some(host);
-        }
+        self.mcp_oauth_host = Some(host);
         self
     }
 
@@ -357,16 +339,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
             let _ = crate::host::sync_agent_schemas(&config.agent_dir);
         }
         let strict_workspace_preset = reason == SessionStartReason::Startup && !has_metadata_preset;
-        let mut resolved_workspace = load_coding_workspace_for_generation(
+        let resolved_workspace = load_coding_workspace_for_generation(
             &config,
             strict_workspace_preset,
-            metadata_confine || self.guest_oncall_sandbox,
+            metadata_confine,
         )
         .map_err(SessionError::Runtime)?;
-        if self.guest_oncall_sandbox {
-            resolved_workspace.confine_to_roots = true;
-            resolved_workspace.preset_confine_to_roots = true;
-        }
         let resolved_cwd = resolved_workspace.spec.cwd().to_path_buf();
         config.cwd = resolved_cwd.clone();
         config.workspace = Some(resolved_workspace.spec.clone().into());
@@ -391,36 +369,22 @@ impl SessionGenerationFactory for ProductSessionFactory {
             )
             .await?;
 
-        let (client_auth, oauth_host, session_cache) = if self.guest_oncall_sandbox {
-            (&self.guest_mcp_auth, None, &self.guest_mcp_sessions)
-        } else {
-            (
-                &self.mcp_auth,
-                self.mcp_oauth_host.as_ref(),
-                &self.mcp_sessions,
-            )
-        };
-
         let mcp_phase = prepare_coding_mcp(CodingMcpInput {
             config: &config,
             project_trusted,
             has_js_host: self.js_plugin_host.is_some(),
-            shared_oncall_only: self.guest_oncall_sandbox,
             runtime_scope,
             generation_overlay: &generation_overlay,
             restored_configuration: restored_configuration.as_ref(),
             extension_servers: js_phase.extension_mcp_servers,
-            client_auth,
-            oauth_host,
-            session_cache,
+            client_auth: &self.mcp_auth,
+            oauth_host: self.mcp_oauth_host.as_ref(),
+            session_cache: &self.mcp_sessions,
         })
         .await?;
 
-        let memory = if self.guest_oncall_sandbox {
-            None
-        } else {
-            prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?
-        };
+        let memory =
+            prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?;
         let package_reconciliations = if config.offline {
             Vec::new()
         } else {
@@ -478,7 +442,6 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 builtin_providers,
                 telemetry: telemetry_context,
                 base_tool_lease: Some(base_tool_lease),
-                guest_oncall_sandbox: self.guest_oncall_sandbox,
                 #[cfg(feature = "ratatui")]
                 tui_overlay_launcher: self.tui_overlay_launcher.clone(),
             })

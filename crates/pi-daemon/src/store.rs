@@ -34,14 +34,6 @@ CREATE TABLE IF NOT EXISTS owner_pairings (
     paired_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS oncall_groups (
-    channel_id TEXT NOT NULL,
-    conversation_id TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (channel_id, conversation_id)
-);
-
 CREATE TABLE IF NOT EXISTS inbox_dedupe (
     channel_id TEXT NOT NULL,
     dedupe_key TEXT NOT NULL,
