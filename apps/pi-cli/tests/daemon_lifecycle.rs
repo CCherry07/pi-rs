@@ -1594,3 +1594,194 @@ async fn daemon_rejects_world_readable_channels_json_and_reloads_valid_feishu_co
     assert!(stop_out.status.success());
     cleanup.pid = None;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_daemon_dream_force_status_and_channels_json_dreaming_hot_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let note_path = agent_dir.join("daemon/home/notes/cli-dream.md");
+    let index_path = agent_dir.join("daemon/home/index.md");
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "cli-dream-write-note",
+                "write",
+                json!({ "path": &note_path, "content": "# CLI Dream\nConsolidated.\n" }),
+            ),
+            (
+                "cli-dream-write-idx",
+                "write",
+                json!({ "path": &index_path, "content": "# Personal Notes Index\n- [notes/cli-dream.md]: CLI dream note\n" }),
+            ),
+        ]),
+        ScriptedTurn::Reply("CLI Dreaming force pass completed."),
+    ])
+    .await;
+
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-cli-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "test-model",
+                        "contextWindow": 100000,
+                        "maxTokens": 1024
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-cli-fixture",
+            "defaultModel": "test-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let channels_path = agent_dir.join("channels.json");
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&json!({
+            "daemon": {
+                "permissionMode": "plan",
+                "dreaming": {
+                    "enabled": false,
+                    "intervalMs": 120000,
+                    "minIdleMs": 60000
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: project_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    assert_eq!(start_json["permissionMode"], "plan");
+
+    // 1. `pi daemon dream --json` without `--force` when clean -> 0-token `skipped_no_activity`.
+    let clean_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "dream", "--json"]);
+    assert!(
+        clean_out.status.success(),
+        "pi daemon dream failed: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_json: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_json["status"], "skipped_no_activity");
+    assert_eq!(provider.captured_request_count(), 0);
+
+    // 2. `pi daemon dream --force --json` bypasses `enabled: false` and `plan` mode, updating notes + index.
+    let force_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &["daemon", "dream", "--force", "--json"],
+    );
+    assert!(
+        force_out.status.success(),
+        "pi daemon dream --force failed: {}",
+        String::from_utf8_lossy(&force_out.stderr)
+    );
+    let force_json: Value = serde_json::from_slice(&force_out.stdout).unwrap();
+    assert_eq!(force_json["status"], "completed");
+    assert_eq!(provider.captured_request_count(), 2);
+    assert!(
+        fs::read_to_string(&note_path)
+            .unwrap()
+            .contains("Consolidated.")
+    );
+    assert!(
+        fs::read_to_string(&index_path)
+            .unwrap()
+            .contains("notes/cli-dream.md")
+    );
+
+    // 3. Human `pi daemon status` prints Dreaming summary and notes count.
+    let status_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "status"]);
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_text.contains("Dreaming:")
+            && status_text.contains("completed")
+            && status_text.contains("notes: 1"),
+        "expected Dreaming status line in output:\n{status_text}"
+    );
+
+    // 4. `pi daemon reload` hot-reloads `channels.json` `"daemon": { "dreaming": ... }`.
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&json!({
+            "daemon": {
+                "permissionMode": "auto",
+                "dreaming": {
+                    "enabled": true,
+                    "intervalMs": 3600000,
+                    "minIdleMs": 5000
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reload_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "reload", "--json"]);
+    assert!(
+        reload_out.status.success(),
+        "pi daemon reload failed: {}",
+        String::from_utf8_lossy(&reload_out.stderr)
+    );
+    let status_after = run_pi_cli(&project_dir, &agent_dir, &["daemon", "status", "--json"]);
+    let status_after_json: Value = serde_json::from_slice(&status_after.stdout).unwrap();
+    assert_eq!(status_after_json["permissionMode"], "auto");
+
+    let stop_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+}

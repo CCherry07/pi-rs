@@ -1,3 +1,4 @@
+mod dreaming_runner;
 mod host_impl;
 mod persona;
 mod timer_source;
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,10 +27,11 @@ use pi_coding::{
     Config, ProductSessionFactory, ProjectTrustService, expand_tilde_path, jsonl_session_options,
 };
 use pi_daemon_kernel::{
-    AccessProfile, ApprovalGatePlugin, ApprovalService, DaemonError, DaemonHomeMemory, DaemonStore,
-    DurableInbox, DurableOutbox, FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink,
-    OutboxEnqueueRequest, OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig,
-    PermissionRuleSet, RulePersister, RunOutboxContext, UnattendedPolicy,
+    AccessProfile, ApprovalGatePlugin, ApprovalService, DREAM_SESSION_FILENAME, DaemonError,
+    DaemonHomeMemory, DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
+    FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, OutboxEnqueueRequest, OutboxTarget,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
+    RunOutboxContext, UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
@@ -135,6 +137,10 @@ pub struct DaemonSessionRunner {
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
+    dreaming_config: Arc<std::sync::RwLock<DreamingConfig>>,
+    dreaming_scheduler: DreamingScheduler,
+    dream_lock: Arc<tokio::sync::Mutex<()>>,
+    active_ordinary_claims: Arc<AtomicUsize>,
     extra_readonly_tools: BTreeSet<String>,
     base_allowlisted_build_commands: Vec<String>,
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
@@ -230,6 +236,14 @@ impl DaemonSessionRunner {
         let worktrees = ManagedWorktreeService::new(&config.agent_dir);
 
         let persisted_index = load_persisted_session_index(&sessions_dir);
+        let dreaming_config = Arc::new(std::sync::RwLock::new(DreamingConfig::default()));
+        let dreaming_scheduler = DreamingScheduler::new(
+            store.clone(),
+            inbox.clone(),
+            sessions_dir.clone(),
+            DreamingConfig::default(),
+        )
+        .with_shared_config(Arc::clone(&dreaming_config));
 
         Ok(Self {
             base_config: config,
@@ -254,6 +268,10 @@ impl DaemonSessionRunner {
             js_plugin_host: None,
             mcp_oauth_host: None,
             permission_config: initial_permission_config,
+            dreaming_config,
+            dreaming_scheduler,
+            dream_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_ordinary_claims: Arc::new(AtomicUsize::new(0)),
             extra_readonly_tools: BTreeSet::new(),
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
@@ -336,6 +354,28 @@ impl DaemonSessionRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode
+    }
+
+    pub fn with_shared_dreaming_config(
+        mut self,
+        config: Arc<std::sync::RwLock<DreamingConfig>>,
+    ) -> Self {
+        self.dreaming_scheduler = self
+            .dreaming_scheduler
+            .with_shared_config(Arc::clone(&config));
+        self.dreaming_config = config;
+        self
+    }
+
+    pub fn dreaming_config(&self) -> DreamingConfig {
+        self.dreaming_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn dreaming_scheduler(&self) -> &DreamingScheduler {
+        &self.dreaming_scheduler
     }
 
     /// Returns a [`RulePersister`] that atomically appends remembered `permissions.allow` rules
@@ -696,6 +736,21 @@ impl DaemonSessionRunner {
         state: Arc<DaemonSessionState>,
         use_subagent_origin: bool,
     ) -> SessionGenerationOverlay {
+        self.build_generation_overlay_with_permission_config(
+            bound_thread,
+            state,
+            use_subagent_origin,
+            None,
+        )
+    }
+
+    fn build_generation_overlay_with_permission_config(
+        &self,
+        bound_thread: ThreadKey,
+        state: Arc<DaemonSessionState>,
+        use_subagent_origin: bool,
+        permission_config_override: Option<Arc<std::sync::RwLock<PermissionConfig>>>,
+    ) -> SessionGenerationOverlay {
         let settings_snapshot = self.settings.load(
             &self
                 .owner_config
@@ -721,7 +776,16 @@ impl DaemonSessionRunner {
         let state_for_daemon_plugin = Arc::clone(&state);
 
         let approvals = self.approvals.clone();
-        let shared_permission_config = Arc::clone(&self.permission_config);
+        let effective_permission_config = permission_config_override
+            .as_ref()
+            .map(|cfg| {
+                cfg.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .unwrap_or_else(|| self.permission_config());
+        let shared_permission_config =
+            permission_config_override.unwrap_or_else(|| Arc::clone(&self.permission_config));
         let scoped_overlay_perms = if self.owner_config.workspace_preset.is_some() {
             &settings_snapshot.workspace().permissions
         } else {
@@ -733,7 +797,7 @@ impl DaemonSessionRunner {
             allow: scoped_overlay_perms.allow.clone(),
         };
         let policy = UnattendedPolicy::new()
-            .with_permission_config(self.permission_config())
+            .with_permission_config(effective_permission_config)
             .with_rules(scoped_rules)
             .with_readonly_tools(self.extra_readonly_tools.iter().cloned())
             .with_daemon_home(self.home_memory.clone())
@@ -784,7 +848,9 @@ impl DaemonSessionRunner {
         session_id_or_path: &str,
     ) -> Result<PathBuf, DaemonError> {
         let candidate = Path::new(session_id_or_path.trim());
-        if candidate.is_file() {
+        if candidate.is_file()
+            && candidate.file_name().and_then(|n| n.to_str()) != Some(DREAM_SESSION_FILENAME)
+        {
             return Ok(candidate.to_path_buf());
         }
         let target_id = session_id_or_path.trim();
@@ -799,7 +865,15 @@ impl DaemonSessionRunner {
             if let Ok(summaries) = SessionRepository::list(&repo)
                 && let Some(path) = summaries
                     .into_iter()
-                    .find(|summary| summary.id == target_id)
+                    .find(|summary| {
+                        summary.id == target_id
+                            && summary
+                                .session_file
+                                .as_deref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                != Some(DREAM_SESSION_FILENAME)
+                    })
                     .and_then(|summary| summary.session_file)
             {
                 return Ok(path);
@@ -865,6 +939,11 @@ impl DaemonSessionRunner {
     }
 
     fn record_thread_binding(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
+        if is_dream_thread(thread)
+            || jsonl_path.file_name().and_then(|n| n.to_str()) == Some(DREAM_SESSION_FILENAME)
+        {
+            return;
+        }
         if !session_id.trim().is_empty() {
             self.session_id_to_thread
                 .lock()
@@ -977,6 +1056,9 @@ fn load_persisted_session_index(sessions_dir: &Path) -> HashMap<String, ThreadKe
         if let Ok(raw) = fs::read_to_string(entry.path())
             && let Ok(binding) = serde_json::from_str::<PersistedThreadBinding>(&raw)
             && !binding.session_id.trim().is_empty()
+            && !is_dream_thread(&binding.thread)
+            && binding.jsonl_path.file_name().and_then(|n| n.to_str())
+                != Some(DREAM_SESSION_FILENAME)
         {
             index.insert(binding.session_id, binding.thread);
         }

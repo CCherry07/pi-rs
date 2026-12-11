@@ -10,10 +10,11 @@ use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
 use pi_core::Environment;
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
-    DaemonSessionRunner, DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
-    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode,
-    PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir, SupervisorOptions,
-    WorkerExit, exit_code_for_daemon_error, run_supervisor_with_options,
+    DaemonSessionRunner, DaemonStore, DreamOutcomeStatus, DreamingConfig, EXIT_FATAL_STORAGE,
+    EXIT_INVALID_INPUT, GlobalTimerTicker, LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin,
+    LocalWebhookOptions, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
+    PrivateDaemonDir, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
+    run_supervisor_with_options,
 };
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
@@ -91,6 +92,7 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
         DaemonCommand::Worktree { command, json } => {
             run_worktree(cli, command.as_ref(), *json).await
         }
+        DaemonCommand::Dream { force, json } => run_dream(cli, *force, *json).await,
     }
 }
 
@@ -567,12 +569,30 @@ fn parse_optional_permission_mode(
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct DaemonSectionConfig {
     permission_mode: Option<OwnerPermissionMode>,
+    dreaming: DreamingConfig,
+}
+
+fn validate_dreaming_config(cfg: &DreamingConfig) -> Result<(), String> {
+    if cfg.interval_ms < 0 {
+        return Err("`dreaming.intervalMs` must be >= 0".to_owned());
+    }
+    if cfg.min_idle_ms < 0 {
+        return Err("`dreaming.minIdleMs` must be >= 0".to_owned());
+    }
+    if cfg.stale_checkpoint_ttl_ms < 0 {
+        return Err("`dreaming.staleCheckpointTtlMs` must be >= 0".to_owned());
+    }
+    if cfg.max_transcript_excerpt_bytes == 0 {
+        return Err("`dreaming.maxTranscriptExcerptBytes` must be > 0".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
 struct LoadedChannelsConfig {
     feishu: Option<FeishuOptions>,
     daemon_permission_mode: Option<OwnerPermissionMode>,
+    dreaming: DreamingConfig,
 }
 
 fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
@@ -602,6 +622,7 @@ where
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
     let mut daemon_permission_mode = None;
+    let mut daemon_dreaming = DreamingConfig::default();
 
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -700,7 +721,14 @@ where
                             path.display()
                         )
                     })?;
+                validate_dreaming_config(&daemon_cfg.dreaming).map_err(|err| {
+                    format!(
+                        "invalid `daemon` configuration in {}: {err}",
+                        path.display()
+                    )
+                })?;
                 daemon_permission_mode = daemon_cfg.permission_mode;
+                daemon_dreaming = daemon_cfg.dreaming;
             }
 
             if let Some(feishu_val) = root_obj.get(FEISHU_CHANNEL_ID)
@@ -726,6 +754,7 @@ where
                     return Ok(LoadedChannelsConfig {
                         feishu: None,
                         daemon_permission_mode,
+                        dreaming: daemon_dreaming,
                     });
                 }
 
@@ -749,6 +778,7 @@ where
                 return Ok(LoadedChannelsConfig {
                     feishu: Some(options),
                     daemon_permission_mode,
+                    dreaming: daemon_dreaming,
                 });
             }
         }
@@ -765,6 +795,7 @@ where
         return Ok(LoadedChannelsConfig {
             feishu: None,
             daemon_permission_mode,
+            dreaming: daemon_dreaming,
         });
     };
 
@@ -803,6 +834,7 @@ where
     Ok(LoadedChannelsConfig {
         feishu: Some(options),
         daemon_permission_mode,
+        dreaming: daemon_dreaming,
     })
 }
 
@@ -816,6 +848,7 @@ struct ChannelDiscoveryConfig {
     webhook_secret: Option<String>,
     permission_mode_override: Option<OwnerPermissionMode>,
     shared_permission_config: Arc<RwLock<PermissionConfig>>,
+    shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
     tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
 }
 
@@ -901,6 +934,10 @@ impl ChannelDiscoveryConfig {
             .shared_permission_config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_permission_config;
+        *self
+            .shared_dreaming_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded_channels.dreaming;
 
         Ok(factories)
     }
@@ -1037,6 +1074,7 @@ async fn run_single_daemon_worker(
         permission_mode_override.unwrap_or_default(),
         PermissionRuleSet::default(),
     )));
+    let shared_dreaming_config = Arc::new(RwLock::new(DreamingConfig::default()));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -1046,6 +1084,7 @@ async fn run_single_daemon_worker(
         webhook_secret: webhook_secret.clone(),
         permission_mode_override,
         shared_permission_config: Arc::clone(&shared_permission_config),
+        shared_dreaming_config: Arc::clone(&shared_dreaming_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
     };
 
@@ -1076,7 +1115,8 @@ async fn run_single_daemon_worker(
 
     let mut runner = DaemonSessionRunner::new(config, store.clone())?
         .with_channel_driver(Arc::clone(&channel_driver))
-        .with_shared_permission_config(Arc::clone(&shared_permission_config));
+        .with_shared_permission_config(Arc::clone(&shared_permission_config))
+        .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config));
     let rule_persister = runner.rule_persister();
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
@@ -1233,8 +1273,94 @@ async fn run_status(cli: &Cli, json_output: bool) -> Result<i32, String> {
             status.outbox.local_retained,
             status.outbox.dead_letter
         );
+        if let Some(ref dreaming) = status.dreaming {
+            let last_at = format_dreaming_timestamp(dreaming.last_dream_at_ms);
+            let notes_count = count_daemon_notes(&agent_dir);
+            println!(
+                "  Dreaming:            {} (last: {}, notes: {})",
+                dreaming.last_status, last_at, notes_count
+            );
+        }
     }
     Ok(0)
+}
+
+fn format_dreaming_timestamp(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return "never".to_owned();
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+        .unwrap_or_else(|| ts_ms.to_string())
+}
+
+fn count_daemon_notes(agent_dir: &Path) -> usize {
+    let notes_dir = agent_dir.join("daemon").join("home").join("notes");
+    count_markdown_files_recursive(&notes_dir)
+}
+
+fn count_markdown_files_recursive(dir: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0_usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry_meta.is_dir() {
+            count += count_markdown_files_recursive(&path);
+        } else if entry_meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            count += 1;
+        }
+    }
+    count
+}
+
+async fn run_dream(cli: &Cli, force: bool, json_output: bool) -> Result<i32, String> {
+    let agent_dir = resolve_agent_dir_only(cli)?;
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    let report = client
+        .trigger_dream(force)
+        .await
+        .map_err(|err| format_ipc_error(&agent_dir, err))?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Dreaming {}: reviewed {} session(s), pruned {} stale checkpoint(s){}.",
+            report.status.as_str(),
+            report.reviewed_sessions,
+            report.pruned_checkpoints,
+            report
+                .session_id
+                .as_deref()
+                .map(|sid| format!(" (session {sid})"))
+                .unwrap_or_default()
+        );
+        if let Some(ref summary) = report.summary {
+            println!("  Summary: {summary}");
+        }
+    }
+    if report.status == DreamOutcomeStatus::Failed {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
 }
 
 async fn run_stop(cli: &Cli, json_output: bool) -> Result<i32, String> {
@@ -1523,6 +1649,24 @@ mod tests {
                 .expect("parse --approve trust flag with prompt");
         assert!(parsed_flag_prompt.approve);
         assert!(parsed_flag_prompt.command.is_none());
+
+        let (dream_args, dream_ext) = split_extension_flags(vec![
+            "daemon".to_owned(),
+            "dream".to_owned(),
+            "--force".to_owned(),
+            "--json".to_owned(),
+        ]);
+        assert!(dream_ext.is_empty());
+        let parsed_dream = Cli::try_parse_pi_from(dream_args).expect("parse daemon dream");
+        assert!(matches!(
+            parsed_dream.command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    force: true,
+                    json: true,
+                }
+            })
+        ));
     }
 
     #[test]
@@ -1705,5 +1849,83 @@ mod tests {
         let bad_mode = load_channels_config_with_env(agent_dir, no_env)
             .expect_err("invalid daemon.permissionMode must fail");
         assert!(bad_mode.contains("invalid `daemon` configuration"));
+
+        // 10. `daemon.dreaming` section parses, defaults cleanly when omitted, validates bounds,
+        //     and hot-reloads via `ChannelDiscoveryConfig::build_factories`.
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "daemon": {
+                    "permissionMode": "plan",
+                    "dreaming": {
+                        "enabled": false,
+                        "intervalMs": 120000,
+                        "minIdleMs": 30000,
+                        "staleCheckpointTtlMs": 86400000,
+                        "maxTranscriptExcerptBytes": 8192
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded_dream =
+            load_channels_config_with_env(agent_dir, no_env).expect("valid daemon.dreaming");
+        assert!(!loaded_dream.dreaming.enabled);
+        assert_eq!(loaded_dream.dreaming.interval_ms, 120_000);
+        assert_eq!(loaded_dream.dreaming.min_idle_ms, 30_000);
+        assert_eq!(loaded_dream.dreaming.stale_checkpoint_ttl_ms, 86_400_000);
+        assert_eq!(loaded_dream.dreaming.max_transcript_excerpt_bytes, 8_192);
+
+        let shared_perm = Arc::new(RwLock::new(PermissionConfig::default()));
+        let shared_dream = Arc::new(RwLock::new(DreamingConfig::default()));
+        let discovery = ChannelDiscoveryConfig {
+            cwd: agent_dir.to_path_buf(),
+            agent_dir: agent_dir.to_path_buf(),
+            project_trusted: false,
+            explicit_native_plugins: Vec::new(),
+            webhook_addr: None,
+            webhook_secret: None,
+            permission_mode_override: None,
+            shared_permission_config: Arc::clone(&shared_perm),
+            shared_dreaming_config: Arc::clone(&shared_dream),
+            tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
+        };
+        discovery
+            .build_factories(&PrepareContext::default())
+            .expect("initial build_factories");
+        assert!(!shared_dream.read().unwrap().enabled);
+        assert_eq!(shared_dream.read().unwrap().interval_ms, 120_000);
+
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "daemon": {
+                    "dreaming": {
+                        "enabled": true,
+                        "intervalMs": 3600000
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        discovery
+            .build_factories(&PrepareContext::default())
+            .expect("hot-reload build_factories");
+        assert!(shared_dream.read().unwrap().enabled);
+        assert_eq!(shared_dream.read().unwrap().interval_ms, 3_600_000);
+
+        fs::write(
+            &channels_path,
+            r#"{"daemon":{"dreaming":{"intervalMs":-1}}}"#,
+        )
+        .unwrap();
+        let bad_dream = discovery
+            .build_factories(&PrepareContext::default())
+            .err()
+            .expect("negative intervalMs must fail atomically");
+        assert!(bad_dream.contains("invalid `daemon` configuration"));
+        assert_eq!(shared_dream.read().unwrap().interval_ms, 3_600_000);
     }
 }

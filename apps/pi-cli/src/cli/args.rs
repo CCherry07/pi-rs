@@ -398,6 +398,15 @@ pub(crate) enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Run a Dreaming memory consolidation pass over recent daemon sessions.
+    Dream {
+        /// Inspect `index.md` and `notes/` even when no new session activity exists since the last pass.
+        #[arg(long)]
+        force: bool,
+        /// Render Dreaming report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

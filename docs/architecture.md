@@ -505,8 +505,11 @@ v3 headers without this metadata extension; the Pi-compatible v3 RPC projection 
 crates/pi-core                  messages, models, tool data and shared Pi v4 wire values
 crates/pi-plugin                Plugin/ProviderPlugin/ChannelPlugin contracts, prepare factories,
                                 capabilities, registries, drivers and ModelRuntime
-crates/pi-daemon                domain-neutral Always-On daemon kernel (`PrivateDaemonDir`, SQLite WAL
-                                `state.db`, Inbox/Outbox/Approvals/Timers, `daemon.sock` IPC, supervisor)
+domains/daemon/kernel             domain-neutral Always-On daemon kernel (`PrivateDaemonDir`, SQLite WAL
+                                `state.db`, Inbox/Timers/Memory & Dreaming/Permissions/Outbox,
+                                `daemon.sock` IPC, supervisor)
+domains/daemon                    Always-On daemon Coding host composition (`DaemonSessionRunner`,
+                                `workspace_enter`, worktrees, Lean Wakeup, `dreaming_runner`)
 crates/pi-agent                 Agent façade, AgentLoop, StreamAssembler, ToolScheduler
 crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
@@ -576,10 +579,11 @@ pi-provider          -> pi-core + pi-plugin
 pi-media             -> pi-core + image codecs
 pi-utils             -> standard library; serde + YAML decoding behind its `frontmatter` feature
 pi-session           -> pi-core + pi-plugin + pi-runtime
-pi-daemon            -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
+pi-daemon-kernel     -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
+pi-daemon            -> pi-daemon-kernel + pi + pi-coding + domains/coding/plugins/*
 pi-settings          -> serde JSON + filesystem persistence only
 pi                   -> pi-session + pi-runtime + pi-core + pi-plugin + pi-provider + optional generic plugins
-pi-coding            -> pi + pi-daemon + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
+pi-coding            -> pi + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
 pi-rpc               -> pi-agent + pi-core + pi-session
 pi-plugin-mcp        -> pi-core + pi-plugin + Pi-owned MCP protocol/transports + rmcp OAuth + filesystem configuration persistence
 pi-acp               -> pi-agent + pi-core + pi-plugin + pi-plugin-mcp + pi-session + official ACP SDK
@@ -602,7 +606,7 @@ plugins/providers/pi-plugin-models
                      -> pi-core + pi-plugin + pi-plugin-openai (credential-blind catalog and routing)
 other plugins/*      -> pi-core + pi-plugin
 pi-runtime           -> pi-core + pi-plugin + pi-agent
-apps/pi-cli          -> pi-coding + pi-rpc + pi-acp + terminal and Markdown adapters
+apps/pi-cli          -> pi-coding + pi-daemon + pi-rpc + pi-acp + terminal and Markdown adapters
                         + pi-media (attachments) + pi-tool-support (Pi read-path semantics)
 apps/pi-desktop      -> pi-coding + pi-coding::projects + pi-session + Tauri
 pi-plugin-manager    -> pi-plugin (native) + pi-runtime + dynamic loading, HTTP/filesystem installation
@@ -5010,7 +5014,7 @@ from first-class Rust Ratatui TUI plugins:
   `"type": "oauth"` entries in `<agent_dir>/auth.json`) are excluded from `global` pools unless
   explicitly configured under `providers.<id>`. `ProductSessionFactory` shares one lazy
   `BudgetService::from_agent_dir` across parent and isolated subagent sessions (skipping built-in
-  registration if loaded as a native `cdylib`), while `CodingDaemonSessionRunner` attaches a
+  registration if loaded as a native `cdylib`), while `DaemonSessionRunner` attaches a
   deduplicated `OutboundLevel::Digest` owner alert sink on `DurableOutbox` and tags daemon ledger
   events with `origin = "daemon"`.
 - **JavaScript Presentation IR middleware bridge (`UiSurfaceSnapshot` / `UiSurfaceFrame`):**
@@ -5031,26 +5035,32 @@ from first-class Rust Ratatui TUI plugins:
 
 ## Always-On daemon and Channel plugins
 
-`crates/pi-daemon` (`pi-daemon`) implements a domain-neutral, single-owner Always-On Sleep-Run
-kernel so external touchpoints (IM bots, loopback webhooks, cron/alarm triggers, and attached local
-TUIs) share durable queuing, unattended guardrails, and notification policy while consuming zero LLM
-tokens and zero idle session RAM between discrete wakes:
+The Always-On daemon is split into an independent domain under `domains/daemon/` with two
+workspace crates (`pi-daemon-kernel` and `pi-daemon`) so external touchpoints (IM bots, loopback
+webhooks, cron/alarm triggers, and attached local TUIs) share durable queuing, unattended
+guardrails, Lean Wakeup memory, and notification policy while consuming zero LLM tokens and zero
+idle session RAM between discrete wakes:
 
-- **Inward dependency boundary & Sleep-Run composition:** `crates/pi-daemon` depends only on
-  `pi-core`, `pi-plugin` (`features = ["channel"]`), `pi-utils`, bundled `rusqlite` WAL, `fs2`, and
-  `axum`—never on `pi-coding` (enforced by `crates/pi/tests/dependency_graph.rs`). `pi-daemon`
-  defines the domain-neutral `DaemonSessionHost` port and NDJSON IPC DTOs (`pi_daemon::ipc`);
-  `domains/coding::daemon_host::CodingDaemonSessionRunner` implements `DaemonSessionHost`, starting
-  Owner sessions in `<agent_dir>/daemon/home`, running strictly native-Rust-only (skipping
+- **Inward dependency boundary & Sleep-Run composition:** `domains/daemon/kernel`
+  (`pi-daemon-kernel`) depends only on `pi-core`, `pi-plugin` (`features = ["channel"]`),
+  `pi-utils`, bundled `rusqlite` WAL, `fs2`, and `axum`—never on `pi-coding` or `pi-workspace`,
+  while `domains/coding` (`pi-coding`) has zero `pi-daemon` or `pi-daemon-kernel` edges (both
+  directions enforced by `crates/pi/tests/dependency_graph.rs`). `pi-daemon-kernel` owns
+  `storage/`, `inbox/`, `timers/`, `memory/`, `permissions/`, `outbox/`, and `runtime/` (defining
+  the `DaemonSessionHost` port and NDJSON IPC DTOs `pi_daemon_kernel::ipc`). `domains/daemon`
+  (`pi-daemon`) re-exports `pi_daemon_kernel::*` and implements `DaemonSessionHost` on
+  `host::DaemonSessionRunner` (preserving `CodingDaemonSessionRunner` as a compatibility alias),
+  starting Owner sessions in `<agent_dir>/daemon/home`, running strictly native-Rust-only (skipping
   configured JavaScript extensions with a one-time diagnostic warning rather than failing background
   wakes), and evicting idle `PiSession`s from memory after a 5-minute `idle_ttl`
   (`DEFAULT_DAEMON_SESSION_IDLE_TTL`) while preserving their Pi v4 `.jsonl` journals and
   `.thread.json` / `.workspace.json` sidecars on disk for seamless rehydration. `apps/pi-cli`
-  composes `DaemonEngine`, `CodingDaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`),
-  and `ChannelPluginDriver` behind `pi daemon <start|run|status|stop|reload|pair|handoff|worktree>`,
-  `pi approve`, and `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`,
-  `approve`, and `reject` directly to the native `pi` binary (or NAPI `runPi` with a disabled
-  callback) without booting the Node `ExtensionHost`.
+  composes `DaemonEngine`, `DaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`), and
+  `ChannelPluginDriver` behind
+  `pi daemon <start|run|status|stop|reload|pair|handoff|worktree|dream>`, `pi approve`, and
+  `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`, `approve`, and `reject`
+  directly to the native `pi` binary (or NAPI `runPi` with a disabled callback) without booting the
+  Node `ExtensionHost`.
 - **Private directory guard, exclusive locking & crash supervisor:** `PrivateDaemonDir::open`
   enforces single-OS-user isolation on `<agent_dir>/daemon/` (`0700` directories, `0600` files),
   rejecting `/`, `$HOME`, `..` traversal, symlinks, and group/world-writable directories, and
@@ -5075,7 +5085,9 @@ tokens and zero idle session RAM between discrete wakes:
      inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
      alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 8` and
      reset to `0` on any human `Prompt` or `ApprovalDecision`).
-  3. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
+  3. **Lean Wakeup memory, `notes/` navigation, `checkpoint_save`, & 24h idle Dreaming (`DaemonHomeMemory`, `DreamingScheduler`, `dreaming_runner`):**
+     `DaemonHomeMemory` idempotently initializes `0700`/`0600` `<agent_dir>/daemon/home/{instructions.md, index.md, notes/}` without overwriting existing files or following symlinks. `DaemonSessionRunner` disables `pi-plugin-memory-hermes` (`features.memory = false`) to avoid dual-memory writes, sanitizes and freezes optional read-only `<agent_dir>/SOUL.md` (or `pi-hermes-memory/SOUL.md`), `pi-hermes-memory/USER.md`, and `instructions.md` into the generation prefix for Prefix Cache stability, and injects `index.md` (truncated at `<= 4,096` UTF-8 bytes) alongside `notes/` guidance per wake in `before_agent_start`. Sessions can write/edit `index.md` and `notes/**` without approval even inside `read_only` repositories (respecting explicit `deny`/`ask` rules and `Plan` mode), while `instructions.md` writes are constitutionally hard-denied on background wakes (`is_background_wake = true`) and gated by explicit approval for direct prompts. Models persist progress before sleeping via `checkpoint_save` (`task_checkpoints` in `state.db`). When `DaemonEngine` is idle (`active_runs == 0`, empty inbox, `min_idle_ms = 300_000` elapsed, `interval_ms = 86_400_000`, `60s` disk-scan throttle) and new non-Dreaming `.jsonl` activity exists since `last_reviewed_mtime_ms` (0-token skip otherwise), `dreaming_runner` prunes `>7d` stale `task_checkpoints` lacking an active `pending_approval`, opens a fresh single-turn `<sessions_dir>/dreaming.jsonl` (excluded from `.thread.json`, `ListSessions`, and delta scans) under `Auto` permissions + `is_background_wake = true`, consolidates insights into `notes/` + `index.md` silently (0 Outbox messages), and updates `dreaming_state`—or sets a `cooldown_until_ms = now_ms + interval_ms` retry guard if `pi-plugin-budget` aborts at 0 HTTP requests.
+  4. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
      wakes stay in `<agent_dir>/daemon/home` with zero Git overhead. Calling `workspace_enter`
      promotes an Owner session into `read_only` or `isolated_worktree` mode
      (`<agent_dir>/daemon/worktrees/<workspace>/<short-id>` on branch `pi/<short-id>`), dynamically
@@ -5083,7 +5095,7 @@ tokens and zero idle session RAM between discrete wakes:
      multi-root workspaces. `prune_clean_idle` removes clean idle worktrees while strictly
      preserving any worktree with uncommitted/untracked changes or unmerged commits ahead of its
      base commit.
-  4. **0-token deferred permissions, declarative rules & `ApprovalGrant`s (`UnattendedPolicy`,
+  5. **0-token deferred permissions, declarative rules & `ApprovalGrant`s (`UnattendedPolicy`,
      `PermissionRuleSet`, `PermissionConfig`, `RiskClassifier`, `ApprovalService`,
      `ApprovalGatePlugin`):** Combines Claude Code-style orthogonal `OwnerPermissionMode`
      (`default`, `accept-edits`, `auto` [default], `plan`, `dont-ask`, `bypass`), additive
@@ -5104,7 +5116,7 @@ tokens and zero idle session RAM between discrete wakes:
      tool_name, canonical_args_hash)` or—for safe non-high-risk calls via `ApproveForSession`—
      atomically persists the suggested narrow rule into global `settings.json` `permissions.allow`
      through an injected `RulePersister` callback and hot-updates active sessions immediately.
-  5. **`DurableOutbox` & 48h anti-nag ledger (`OutboxDispatcher`, `RunOutboxContext`):** Enforces
+  6. **`DurableOutbox` & 48h anti-nag ledger (`OutboxDispatcher`, `RunOutboxContext`):** Enforces
      Silent Runs (`ReplyPolicy::SilentUnlessActionable` emits nothing unless `outbox_send` was
      called), personal `QuietHoursConfig` holding and digest-merging `Digest`/`Progress` deliveries
      while letting `DirectReply`, `Urgent`, and `ApprovalRequest` bypass immediately,
@@ -5151,7 +5163,7 @@ tokens and zero idle session RAM between discrete wakes:
   - **Bidirectional attachments & `OutboxSendTool` security fence:** Inbound images (`image` /
     multi-image `post`) and files download with a 1.2s fast-path ACK budget (and bounded async
     fallback) into `0700`/`0600` `<agent_dir>/daemon/attachments/feishu/<message_id>/` (7-day
-    startup GC; SQLite `state.db` stores only local paths, never raw image bytes). `CodingDaemonSessionRunner`
+    startup GC; SQLite `state.db` stores only local paths, never raw image bytes). `DaemonSessionRunner`
     loads staged images via `pi-media` into `SessionInput.images` and includes local path hints for
     non-image files. Outbound attachments (`outbox_send` `path`) are fenced at the host: Owner
     sessions canonicalize paths against active workspace / worktree / `daemon/attachments` / temp
@@ -5163,11 +5175,12 @@ tokens and zero idle session RAM between discrete wakes:
     symlinks, non-regular files, and Unix modes with `mode & 0o077 != 0` with exit code `64`
     without echoing secrets, defaulting `attachment_dir` to `<agent_dir>/daemon/attachments/feishu`,
     and falling back to `FEISHU_APP_ID`/`FEISHU_APP_SECRET`/`FEISHU_DOMAIN`/`FEISHU_CARD_MODE`
-    when no `"feishu"` section is configured), participating in atomic `pi daemon reload` rollback
-    without clobbering active webhook handles.
+    when no `"feishu"` section is configured), loading `"daemon": { "permissionMode": ..., "dreaming": { ... } }`
+    and participating in atomic `pi daemon reload` hot-reloading and rollback without clobbering
+    active webhook handles.
 - **`daemon.sock` NDJSON streaming & takeover seam:** Beyond management requests (`Status`,
   `Reload`, `Stop`, `Pair`, `Approve`, `Reject`, `Revise`, `Handoff`, `WorktreeList`,
-  `WorktreePrune`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial
+  `WorktreePrune`, `TriggerDream`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial
   `DaemonSessionSnapshot` followed by live `TextDelta`, `MessageAdded`, `ToolStart`, `ToolEnd`,
   `ApprovalRequested`, `ApprovalResolved`, `RunStarted`, and `RunFinished` frames until client
   detach), `SteerSession`, `InterruptSession`, and `ReleaseSessionLease` (aborting/awaiting any

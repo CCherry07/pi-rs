@@ -10,6 +10,7 @@ pub mod webhook_channel;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,14 +26,14 @@ use tokio::task::JoinSet;
 
 use self::ipc::server::handle_ipc_connection;
 use self::ipc::{
-    DaemonHandoffReport, DaemonLiveEvent, DaemonSessionSnapshot, DaemonSessionSummary,
-    DaemonWorktreeInfo, SessionLeaseRelease,
+    DaemonDreamReport, DaemonHandoffReport, DaemonLiveEvent, DaemonSessionSnapshot,
+    DaemonSessionSummary, DaemonWorktreeInfo, SessionLeaseRelease,
 };
 use self::progress_bridge::{AbortOnDrop, run_live_progress_bridge};
 use crate::{
-    AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DurableInbox, DurableOutbox,
-    GlobalTimerTicker, InboxClaim, OutboxDispatcher, OutboxEnqueueRequest, PairingService,
-    PrivateDaemonDir, TimerRunOutcome,
+    AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DreamOutcomeStatus, DreamingState,
+    DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim, OutboxDispatcher,
+    OutboxEnqueueRequest, PairingService, PrivateDaemonDir, TimerRunOutcome,
 };
 
 /// Callback invoked whenever a running session emits a live transcript/tool/approval event.
@@ -109,6 +110,47 @@ pub trait DaemonSessionHost: Send + Sync {
 
     async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
         Ok(Vec::new())
+    }
+
+    async fn run_dream(
+        &self,
+        _force: bool,
+        _now_ms: i64,
+    ) -> Result<DaemonDreamReport, DaemonError> {
+        Ok(DaemonDreamReport {
+            status: DreamOutcomeStatus::SkippedNoActivity,
+            session_id: None,
+            reviewed_sessions: 0,
+            pruned_checkpoints: 0,
+            summary: None,
+            state: DreamingState::default(),
+        })
+    }
+
+    fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {
+        Ok(None)
+    }
+
+    fn should_run_idle_dream(
+        &self,
+        _now_ms: i64,
+        _active_runs: usize,
+        _last_ordinary_activity_ms: i64,
+    ) -> Result<bool, DaemonError> {
+        Ok(false)
+    }
+
+    async fn poll_idle_dream(
+        &self,
+        now_ms: i64,
+        active_runs: usize,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<Option<DaemonDreamReport>, DaemonError> {
+        if self.should_run_idle_dream(now_ms, active_runs, last_ordinary_activity_ms)? {
+            self.run_dream(false, now_ms).await.map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     async fn shutdown(&self) -> Result<(), DaemonError>;
@@ -266,6 +308,7 @@ impl Drop for SocketFileCleanupGuard {
 
 pub(super) struct EngineSharedState {
     pub(super) started_at_ms: i64,
+    pub(super) last_ordinary_activity_ms: AtomicI64,
     pub(super) socket_path: PathBuf,
     pub(super) pairing: PairingService,
     pub(super) inbox: DurableInbox,
@@ -511,9 +554,11 @@ impl BoundDaemonEngine {
         });
 
         // Main Sleep-Run scheduler loop: bounded concurrency (`max_concurrent_runs`),
-        // `GlobalTimerTicker`, reactive + periodic `OutboxDispatcher`, and `idle_ttl` eviction.
+        // `GlobalTimerTicker`, reactive + periodic `OutboxDispatcher`, `idle_ttl` eviction,
+        // and 0-token idle Dreaming checks.
         let max_concurrent = state.options.max_concurrent_runs.max(1);
         let mut active_runs: JoinSet<Result<(), DaemonError>> = JoinSet::new();
+        let mut active_dream: Option<tokio::task::JoinHandle<()>> = None;
         let mut idle_interval = tokio::time::interval(
             state
                 .options
@@ -561,12 +606,22 @@ impl BoundDaemonEngine {
                 let claim_now = pi_utils::time::unix_timestamp_ms();
                 match state.inbox.claim_next_ready(claim_now, max_concurrent) {
                     Ok(Some(claim)) => {
+                        let is_ordinary = !crate::is_dream_thread(&claim.thread);
+                        if is_ordinary {
+                            update_max_timestamp(&state.last_ordinary_activity_ms, claim_now);
+                        }
                         let run_state = Arc::clone(&state);
                         active_runs.spawn(async move {
                             let mut settle_guard =
                                 ClaimSettlementGuard::new(claim.clone(), Arc::clone(&run_state));
                             let res = run_state.host.execute_claim(claim).await;
                             let finish_now = pi_utils::time::unix_timestamp_ms();
+                            if is_ordinary {
+                                update_max_timestamp(
+                                    &run_state.last_ordinary_activity_ms,
+                                    finish_now,
+                                );
+                            }
                             let settle_res = match &res {
                                 Ok(outcome) => {
                                     settle_guard.settle_ok(&outcome.session_id, finish_now)
@@ -615,6 +670,29 @@ impl BoundDaemonEngine {
 
             let _ = state.host.evict_idle_sessions().await;
 
+            if active_dream
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+                && let Some(handle) = active_dream.take()
+            {
+                let _ = handle.await;
+            }
+            if active_runs.is_empty() && active_dream.is_none() && !state.stop_signal.is_aborted() {
+                let dream_now_ms = pi_utils::time::unix_timestamp_ms();
+                let last_activity_ms = state.last_ordinary_activity_ms.load(Ordering::Acquire);
+                if state
+                    .host
+                    .should_run_idle_dream(dream_now_ms, 0, last_activity_ms)
+                    .unwrap_or(false)
+                {
+                    let dream_state = Arc::clone(&state);
+                    active_dream = Some(tokio::spawn(async move {
+                        let _ = dream_state.host.run_dream(false, dream_now_ms).await;
+                        dream_state.wake_notify.notify_one();
+                    }));
+                }
+            }
+
             tokio::select! {
                 () = state.stop_signal.wait() => break,
                 () = state.wake_notify.notified() => {}
@@ -625,6 +703,16 @@ impl BoundDaemonEngine {
                         loop_error = Some(err);
                         break;
                     }
+                }
+                _ = async {
+                    match active_dream.as_mut() {
+                        Some(handle) => {
+                            let _ = handle.await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if active_dream.is_some() => {
+                    active_dream = None;
                 }
                 _ = idle_interval.tick() => {}
                 _ = timer_interval.tick() => {}
@@ -640,12 +728,21 @@ impl BoundDaemonEngine {
             .shutdown(state.options.channel_drain_timeout)
             .await;
 
-        // 2. Drain in-flight runs up to `channel_drain_timeout` and perform a final Outbox flush.
+        // 2. Drain in-flight runs (and any active Dreaming pass) up to `channel_drain_timeout` and perform a final Outbox flush.
         let _ = tokio::time::timeout(state.options.channel_drain_timeout, async {
             while active_runs.join_next().await.is_some() {}
         })
         .await;
         active_runs.abort_all();
+        if let Some(handle) = active_dream.take() {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(state.options.channel_drain_timeout, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
 
         let _ = state
             .outbox_dispatcher
@@ -740,6 +837,7 @@ impl DaemonEngine {
         let (live_events_tx, _) = broadcast::channel(512);
         let state = Arc::new(EngineSharedState {
             started_at_ms: now_ms,
+            last_ordinary_activity_ms: AtomicI64::new(now_ms),
             socket_path: sock_path,
             pairing,
             inbox,
@@ -763,5 +861,16 @@ impl DaemonEngine {
             socket_cleanup,
             daemon_dir,
         })
+    }
+}
+
+fn update_max_timestamp(target: &AtomicI64, candidate_ms: i64) {
+    let mut prev = target.load(Ordering::Acquire);
+    while candidate_ms > prev {
+        match target.compare_exchange_weak(prev, candidate_ms, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
     }
 }

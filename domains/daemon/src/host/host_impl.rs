@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
@@ -11,10 +11,11 @@ use pi::session::{
 };
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
 use pi_daemon_kernel::{
-    AccessProfile, DaemonError, DaemonHandoffReport, DaemonLiveEvent, DaemonSessionHost,
-    DaemonSessionSnapshot, DaemonSessionSummary, DaemonWorktreeInfo, FinalizeRunOutcome,
-    HostClaimOutcome, InboxClaim, LiveEventSink, RunOutboxContext, SessionLeaseRelease,
-    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
+    AccessProfile, DREAM_SESSION_FILENAME, DaemonDreamReport, DaemonError, DaemonHandoffReport,
+    DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot, DaemonSessionSummary,
+    DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome, InboxClaim,
+    LiveEventSink, RunOutboxContext, SessionLeaseRelease, TIMER_CHANNEL_ID, TaskCheckpoint,
+    TimerRunOutcome, effective_chain_depth_for_claim, is_dream_thread,
     resume_prompt_for_approval_resolution,
 };
 use pi_plugin::channel::{ControlAction, InboundKind, ThreadKey};
@@ -192,7 +193,10 @@ fn extract_run_finish_error(outcome: &PromptOutcome) -> Option<String> {
     }
 }
 
-fn extract_assistant_text(outcome: &PromptOutcome, deferred_for_approval: bool) -> Option<String> {
+pub(super) fn extract_assistant_text(
+    outcome: &PromptOutcome,
+    deferred_for_approval: bool,
+) -> Option<String> {
     if deferred_for_approval {
         return None;
     }
@@ -236,6 +240,31 @@ fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
     }
 }
 
+struct ActiveClaimGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl ActiveClaimGuard {
+    fn acquire(counter: &Arc<AtomicUsize>, track: bool) -> Self {
+        if track {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Self {
+                counter: Some(Arc::clone(counter)),
+            }
+        } else {
+            Self { counter: None }
+        }
+    }
+}
+
+impl Drop for ActiveClaimGuard {
+    fn drop(&mut self) {
+        if let Some(ref counter) = self.counter {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl DaemonSessionRunner {
     /// Claims the next ready [`InboxClaim`] (if any) and executes it immediately.
     pub async fn execute_next_ready(
@@ -255,6 +284,10 @@ impl DaemonSessionRunner {
         &self,
         claim: InboxClaim,
     ) -> Result<DaemonClaimOutcome, DaemonError> {
+        let _claim_guard = ActiveClaimGuard::acquire(
+            &self.active_ordinary_claims,
+            !is_dream_thread(&claim.thread),
+        );
         let _ = self.evict_idle_sessions().await;
         let result = self.execute_claim_inner(&claim).await;
         if let Err(ref error) = result
@@ -647,7 +680,11 @@ impl DaemonSessionRunner {
                 let Ok(binding) = serde_json::from_str::<PersistedThreadBinding>(&raw) else {
                     continue;
                 };
-                if binding.session_id.trim().is_empty() {
+                if binding.session_id.trim().is_empty()
+                    || is_dream_thread(&binding.thread)
+                    || binding.jsonl_path.file_name().and_then(|n| n.to_str())
+                        == Some(DREAM_SESSION_FILENAME)
+                {
                     continue;
                 }
 
@@ -700,6 +737,12 @@ impl DaemonSessionRunner {
             .collect();
 
         for cached in cached_entries {
+            if is_dream_thread(&cached.thread)
+                || cached.jsonl_path.file_name().and_then(|n| n.to_str())
+                    == Some(DREAM_SESSION_FILENAME)
+            {
+                continue;
+            }
             let sid = cached.session.id();
             let ws_state = cached
                 .state
@@ -996,6 +1039,43 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .prune_clean_idle(max_idle_ms)
             .map(|list| list.into_iter().map(to_worktree_info).collect())
             .map_err(DaemonError::InvalidInput)
+    }
+
+    async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
+        self.dreaming_scheduler.reset_scan_throttle();
+        Ok(Vec::new())
+    }
+
+    async fn run_dream(&self, force: bool, now_ms: i64) -> Result<DaemonDreamReport, DaemonError> {
+        DaemonSessionRunner::run_dream(self, force, now_ms).await
+    }
+
+    fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {
+        DaemonSessionRunner::dreaming_state(self)
+    }
+
+    fn should_run_idle_dream(
+        &self,
+        now_ms: i64,
+        active_runs: usize,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<bool, DaemonError> {
+        DaemonSessionRunner::should_run_idle_dream(
+            self,
+            now_ms,
+            active_runs,
+            last_ordinary_activity_ms,
+        )
+    }
+
+    async fn poll_idle_dream(
+        &self,
+        now_ms: i64,
+        active_runs: usize,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<Option<DaemonDreamReport>, DaemonError> {
+        DaemonSessionRunner::poll_idle_dream(self, now_ms, active_runs, last_ordinary_activity_ms)
+            .await
     }
 
     async fn shutdown(&self) -> Result<(), DaemonError> {

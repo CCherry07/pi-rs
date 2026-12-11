@@ -8,12 +8,12 @@ use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
 use super::protocol::{
-    DaemonDreamReport, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport, DaemonStatusReport,
-    DaemonSteerReport, IpcRequest, IpcResponse, read_ndjson_frame, write_ndjson_frame,
+    DaemonLiveEvent, DaemonPairReport, DaemonReloadReport, DaemonStatusReport, DaemonSteerReport,
+    IpcRequest, IpcResponse, read_ndjson_frame, write_ndjson_frame,
 };
 use crate::memory::dreaming::load_dreaming_state;
 use crate::runtime::EngineSharedState;
-use crate::{DaemonError, DreamOutcomeStatus, PAIRING_CODE_TTL_MS};
+use crate::{DaemonError, DreamingState, PAIRING_CODE_TTL_MS};
 
 fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
     let code = match &err {
@@ -162,7 +162,10 @@ async fn dispatch_ipc_request(
                     .permission_rules_probe
                     .as_ref()
                     .map(|probe| probe()),
-                dreaming: Some(load_dreaming_state(state.inbox.store())?),
+                dreaming: match state.host.dreaming_state()? {
+                    Some(ds) => Some(ds),
+                    None => Some(load_dreaming_state(state.inbox.store())?),
+                },
             };
             Ok(IpcResponse::Status {
                 status: Box::new(status),
@@ -357,16 +360,12 @@ async fn dispatch_ipc_request(
             let release = state.host.release_session_lease(&target).await?;
             Ok(IpcResponse::LeaseReleased { release })
         }
-        IpcRequest::TriggerDream { force: _ } => {
-            let dreaming_state = load_dreaming_state(state.inbox.store())?;
-            Ok(IpcResponse::DreamReport(DaemonDreamReport {
-                status: DreamOutcomeStatus::SkippedNoActivity,
-                session_id: None,
-                reviewed_sessions: 0,
-                pruned_checkpoints: 0,
-                summary: None,
-                state: dreaming_state,
-            }))
+        IpcRequest::TriggerDream { force } => {
+            let mut report = state.host.run_dream(force, now_ms).await?;
+            if state.host.dreaming_state()?.is_none() && report.state == DreamingState::default() {
+                report.state = load_dreaming_state(state.inbox.store())?;
+            }
+            Ok(IpcResponse::DreamReport(report))
         }
     }
 }
