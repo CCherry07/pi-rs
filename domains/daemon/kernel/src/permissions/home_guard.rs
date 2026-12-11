@@ -4,10 +4,13 @@ use serde_json::Value;
 
 use super::rules::{canonicalize_rule_tool_name, extract_file_paths};
 use super::shell_classifier::{
-    basename_of, extract_command_substitutions, is_safe_readonly_shell_command,
-    is_tail_follow_flag, loose_shell_words, split_shell_outside_quotes, unwrap_command_program,
+    basename_of, extract_command_substitutions, is_env_assignment_token,
+    is_safe_readonly_shell_command, is_tail_follow_flag, loose_shell_words,
+    split_shell_outside_quotes, unwrap_command_program,
 };
 use crate::{DaemonHomeMemory, DaemonHomePathKind};
+
+const MAX_SHELL_ANALYSIS_DEPTH: u8 = 8;
 
 pub(super) fn is_structured_file_tool(tool: &str) -> bool {
     matches!(
@@ -100,7 +103,7 @@ fn shell_mutates_instructions_inner(
     cmd: &str,
     depth: u8,
 ) -> bool {
-    if depth > 4 {
+    if depth > MAX_SHELL_ANALYSIS_DEPTH {
         return false;
     }
     if !is_powershell && is_safe_readonly_shell_command(cmd) {
@@ -109,6 +112,31 @@ fn shell_mutates_instructions_inner(
 
     let mut current_cwd = home_ctx.map(|(_, base)| base.to_path_buf());
     for chain in split_shell_outside_quotes(cmd, &[";", "&&", "||", "\n"]) {
+        if let Some(mutates) = paren_group_mutates_instructions(
+            home_ctx,
+            current_cwd.as_deref(),
+            is_powershell,
+            &chain,
+            depth,
+        ) {
+            if mutates {
+                return true;
+            }
+            continue;
+        }
+
+        if chain_or_stages_mutate_instructions(
+            home_ctx,
+            current_cwd.as_deref(),
+            is_powershell,
+            &chain,
+            depth,
+        ) {
+            return true;
+        }
+
+        // Update persistent cwd for `cd` / `pushd` (including `{ cd dir; ...; }`) after
+        // checking the chain's own redirections / substitutions.
         if let Some((home, _)) = home_ctx
             && let Some(ref mut cwd) = current_cwd
             && !chain.contains('|')
@@ -116,67 +144,131 @@ fn shell_mutates_instructions_inner(
             && let Some(resolved_dir) = resolve_cd_dir(home, cwd, &next_dir)
         {
             *cwd = resolved_dir;
-            continue;
-        }
-
-        let pipe_stages = split_shell_outside_quotes(&chain, &["|"]);
-        let chain_has_interpreter = pipe_stages.iter().any(|stage| {
-            let words = loose_shell_words(stage);
-            unwrap_command_program(&words)
-                .is_some_and(|(prog, _)| is_interpreter_or_shell_program(prog))
-        });
-
-        for stage in &pipe_stages {
-            for target in extract_output_redirection_targets(stage) {
-                if candidate_is_instructions(home_ctx, current_cwd.as_deref(), &target) {
-                    return true;
-                }
-            }
-
-            if chain_has_interpreter {
-                if interpreter_chain_mutates_instructions(
-                    home_ctx,
-                    current_cwd.as_deref(),
-                    &chain,
-                    &pipe_stages,
-                    depth,
-                ) {
-                    return true;
-                }
-                continue;
-            }
-
-            if is_powershell {
-                if !is_readonly_powershell_stage(stage)
-                    && stage_or_chain_fragments_match(home_ctx, current_cwd.as_deref(), stage)
-                {
-                    return true;
-                }
-                continue;
-            }
-
-            let words = loose_shell_words(stage);
-            let Some((prog, args)) = unwrap_command_program(&words) else {
-                continue;
-            };
-            if is_readonly_bash_stage(prog, args, stage) {
-                continue;
-            }
-            if matches!(prog, "cp" | "ln" | "install") {
-                if copy_like_stage_targets_instructions(home_ctx, current_cwd.as_deref(), args) {
-                    return true;
-                }
-                continue;
-            }
-            if stage_or_chain_fragments_match(home_ctx, current_cwd.as_deref(), stage) {
-                return true;
-            }
         }
     }
 
     extract_command_substitutions(cmd)
         .into_iter()
         .any(|sub| shell_mutates_instructions_inner(home_ctx, false, &sub, depth + 1))
+}
+
+fn paren_group_mutates_instructions(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    is_powershell: bool,
+    segment: &str,
+    depth: u8,
+) -> Option<bool> {
+    let (inner, trailing) = extract_outer_paren_group(segment)?;
+    if depth >= MAX_SHELL_ANALYSIS_DEPTH {
+        return Some(false);
+    }
+    let sub_ctx = home_ctx.map(|(h, base)| (h, current_cwd.unwrap_or(base)));
+    if shell_mutates_instructions_inner(sub_ctx, is_powershell, inner, depth + 1) {
+        return Some(true);
+    }
+    if !trailing.trim().is_empty()
+        && chain_or_stages_mutate_instructions(
+            home_ctx,
+            current_cwd,
+            is_powershell,
+            trailing,
+            depth + 1,
+        )
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn chain_or_stages_mutate_instructions(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    is_powershell: bool,
+    chain: &str,
+    depth: u8,
+) -> bool {
+    if depth > MAX_SHELL_ANALYSIS_DEPTH {
+        return false;
+    }
+    let pipe_stages = split_shell_outside_quotes(chain, &["|"]);
+    let chain_has_interpreter = pipe_stages.iter().any(|stage| {
+        let words = clean_stage_words(stage);
+        unwrap_command_program(&words)
+            .is_some_and(|(prog, _)| is_interpreter_or_shell_program(prog))
+    });
+
+    for stage in &pipe_stages {
+        if let Some(mutates) =
+            paren_group_mutates_instructions(home_ctx, current_cwd, is_powershell, stage, depth)
+        {
+            if mutates {
+                return true;
+            }
+            continue;
+        }
+
+        let words = clean_stage_words(stage);
+        let stage_cwd = resolve_stage_cwd(home_ctx, current_cwd, &words);
+        let effective_cwd = stage_cwd.as_deref().or(current_cwd);
+
+        for target in extract_output_redirection_targets(stage) {
+            if candidate_is_instructions(home_ctx, effective_cwd, &target) {
+                return true;
+            }
+        }
+
+        if chain_has_interpreter {
+            if interpreter_chain_mutates_instructions(
+                home_ctx,
+                effective_cwd,
+                chain,
+                &pipe_stages,
+                depth,
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        if is_powershell {
+            if !is_readonly_powershell_stage(stage)
+                && stage_or_chain_fragments_match(home_ctx, effective_cwd, stage)
+            {
+                return true;
+            }
+            continue;
+        }
+
+        let Some((prog, args)) = unwrap_command_program(&words) else {
+            continue;
+        };
+        if is_readonly_bash_stage(prog, args, stage) {
+            continue;
+        }
+        if matches!(prog, "cp" | "ln" | "install") {
+            if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args) {
+                return true;
+            }
+            continue;
+        }
+        if matches!(prog, "mv" | "rsync") {
+            if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args)
+                || stage_or_chain_fragments_match(home_ctx, effective_cwd, stage)
+            {
+                return true;
+            }
+            continue;
+        }
+        if prog == "sed" && sed_stage_targets_instructions(home_ctx, effective_cwd, args) {
+            return true;
+        }
+        if stage_or_chain_fragments_match(home_ctx, effective_cwd, stage) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn interpreter_chain_mutates_instructions(
@@ -220,7 +312,9 @@ fn interpreter_chain_mutates_instructions(
         return true;
     }
     for stage in pipe_stages {
-        let words = loose_shell_words(stage);
+        let words = clean_stage_words(stage);
+        let stage_cwd = resolve_stage_cwd(home_ctx, current_cwd, &words);
+        let effective_cwd = stage_cwd.as_deref().or(current_cwd);
         let Some((prog, args)) = unwrap_command_program(&words) else {
             continue;
         };
@@ -235,7 +329,7 @@ fn interpreter_chain_mutates_instructions(
                         && args[idx].contains('c')))
                     && let Some(script) = args.get(idx + 1)
                 {
-                    let scoped_ctx = home_ctx.map(|(h, base)| (h, current_cwd.unwrap_or(base)));
+                    let scoped_ctx = home_ctx.map(|(h, base)| (h, effective_cwd.unwrap_or(base)));
                     if shell_mutates_instructions_inner(scoped_ctx, false, script, depth + 1) {
                         return true;
                     }
@@ -243,7 +337,7 @@ fn interpreter_chain_mutates_instructions(
             }
         } else if prog.eq_ignore_ascii_case("eval") && !args.is_empty() {
             let joined = args.join(" ");
-            let scoped_ctx = home_ctx.map(|(h, base)| (h, current_cwd.unwrap_or(base)));
+            let scoped_ctx = home_ctx.map(|(h, base)| (h, effective_cwd.unwrap_or(base)));
             if shell_mutates_instructions_inner(scoped_ctx, false, &joined, depth + 1) {
                 return true;
             }
@@ -365,14 +459,24 @@ fn is_readonly_bash_stage(prog: &str, args: &[String], stage: &str) -> bool {
                 || arg == "--hostname-bin"
                 || arg.starts_with("--hostname-bin=")
         }),
-        "sed" => !args.iter().any(|arg| {
-            arg == "-i"
-                || arg.starts_with("-i")
-                || arg == "--in-place"
-                || arg.starts_with("--in-place=")
-        }),
         _ => false,
     }
+}
+
+fn sed_stage_targets_instructions(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    args: &[String],
+) -> bool {
+    args.iter().any(|arg| {
+        arg.split([';', '\n']).any(|cmd_part| {
+            let trimmed = cmd_part.trim();
+            trimmed.match_indices(['w', 'W']).any(|(pos, _)| {
+                let after = trimmed[pos + 1..].trim();
+                !after.is_empty() && candidate_is_instructions(home_ctx, current_cwd, after)
+            })
+        })
+    })
 }
 
 fn is_readonly_powershell_stage(stage: &str) -> bool {
@@ -400,19 +504,26 @@ fn is_readonly_powershell_stage(stage: &str) -> bool {
 }
 
 fn copy_like_stage_targets_instructions(
+    prog: &str,
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     args: &[String],
 ) -> bool {
+    let supports_dash_t_dir = prog != "rsync";
     let mut non_flags = Vec::new();
     let mut target_dirs = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "-t" || arg == "--target-directory" {
+        if supports_dash_t_dir && (arg == "-t" || arg == "--target-directory") {
             if let Some(dir) = iter.next() {
                 target_dirs.push(dir.as_str());
             }
         } else if let Some(dir) = arg.strip_prefix("--target-directory=") {
+            target_dirs.push(dir);
+        } else if supports_dash_t_dir
+            && let Some(dir) = arg.strip_prefix("-t")
+            && !dir.is_empty()
+        {
             target_dirs.push(dir);
         } else if !arg.starts_with('-') {
             non_flags.push(arg.as_str());
@@ -447,13 +558,167 @@ fn dir_is_daemon_home(
     })
 }
 
-fn extract_cd_target(chain: &str) -> Option<String> {
-    let words = loose_shell_words(chain);
-    let (prog, args) = unwrap_command_program(&words)?;
-    if prog != "cd" {
+fn clean_stage_words(stage: &str) -> Vec<String> {
+    let mut words = loose_shell_words(stage);
+    while words
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "{" | "("))
+    {
+        words.remove(0);
+    }
+    while words
+        .last()
+        .is_some_and(|w| matches!(w.as_str(), "}" | ")" | ";"))
+    {
+        words.pop();
+    }
+    if let Some(first) = words.first_mut()
+        && let Some(stripped) = first.strip_prefix('{')
+        && !stripped.contains(['}', ','])
+    {
+        *first = stripped.to_owned();
+    }
+    words
+}
+
+fn extract_outer_paren_group(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    let trimmed = trimmed
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if !trimmed.starts_with('(') {
         return None;
     }
-    args.iter().rfind(|a| !a.starts_with('-')).cloned()
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if in_single {
+            if ch == b'\'' {
+                in_single = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_double {
+            if ch == b'\\' {
+                idx = (idx + 2).min(bytes.len());
+                continue;
+            }
+            if ch == b'"' {
+                in_double = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match ch {
+            b'\'' => {
+                in_single = true;
+                idx += 1;
+            }
+            b'"' => {
+                in_double = true;
+                idx += 1;
+            }
+            b'\\' => {
+                idx = (idx + 2).min(bytes.len());
+            }
+            b'(' => {
+                depth += 1;
+                idx += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = trimmed[1..idx].trim();
+                    let trailing = trimmed[idx + 1..].trim();
+                    return Some((inner, trailing));
+                }
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn extract_env_chdir(words: &[String]) -> Option<String> {
+    let mut idx = 0;
+    while idx < words.len() {
+        let token = words[idx].as_str();
+        if is_env_assignment_token(token) {
+            idx += 1;
+            continue;
+        }
+        match basename_of(token) {
+            "command" | "builtin" | "exec" | "nohup" | "time" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "env" => {
+                idx += 1;
+                let mut found = None;
+                while idx < words.len() {
+                    let arg = words[idx].as_str();
+                    if arg == "-C" || arg == "--chdir" {
+                        if let Some(dir) = words.get(idx + 1) {
+                            found = Some(dir.clone());
+                        }
+                        idx += 2;
+                    } else if let Some(dir) = arg.strip_prefix("--chdir=") {
+                        found = Some(dir.to_owned());
+                        idx += 1;
+                    } else if let Some(dir) = arg.strip_prefix("-C")
+                        && !dir.is_empty()
+                    {
+                        found = Some(dir.to_owned());
+                        idx += 1;
+                    } else if arg == "-u" || arg == "--unset" || arg == "-S" {
+                        idx += 2;
+                    } else if arg.starts_with('-') || is_env_assignment_token(arg) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return found;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_stage_cwd(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    words: &[String],
+) -> Option<PathBuf> {
+    let (home, base_cwd) = home_ctx?;
+    let effective_base = current_cwd.unwrap_or(base_cwd);
+    if let Some(dir) = extract_env_chdir(words)
+        && let Some(resolved) = resolve_cd_dir(home, effective_base, &dir)
+    {
+        return Some(resolved);
+    }
+    Some(effective_base.to_path_buf())
+}
+
+fn extract_cd_target(chain: &str) -> Option<String> {
+    let words = clean_stage_words(chain);
+    let (prog, args) = unwrap_command_program(&words)?;
+    if !matches!(prog, "cd" | "pushd") {
+        return None;
+    }
+    args.iter()
+        .rfind(|a| !a.starts_with('-') && !(prog == "pushd" && a.starts_with('+')))
+        .cloned()
 }
 
 fn resolve_cd_dir(home: &DaemonHomeMemory, cwd: &Path, target: &str) -> Option<PathBuf> {
@@ -523,15 +788,38 @@ fn extract_output_redirection_targets(stage: &str) -> Vec<String> {
             }
             b'>' => {
                 idx += 1;
+                let mut had_modifier = false;
                 if idx < bytes.len() && matches!(bytes[idx], b'>' | b'|') {
+                    had_modifier = true;
                     idx += 1;
                 }
-                if idx < bytes.len() && bytes[idx] == b'&' {
-                    idx += 1;
-                    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                        idx += 1;
+                if !had_modifier && idx < bytes.len() && bytes[idx] == b'&' {
+                    let after_amp = idx + 1;
+                    let mut p = after_amp;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
                     }
-                    continue;
+                    let is_boundary = |pos: usize| {
+                        pos == bytes.len()
+                            || bytes[pos].is_ascii_whitespace()
+                            || matches!(bytes[pos], b';' | b'|' | b'&' | b'>' | b'<' | b')')
+                    };
+                    let fd_end = if p < bytes.len() && bytes[p] == b'-' && is_boundary(p + 1) {
+                        Some(p + 1)
+                    } else if p < bytes.len() && bytes[p].is_ascii_digit() {
+                        let mut q = p;
+                        while q < bytes.len() && bytes[q].is_ascii_digit() {
+                            q += 1;
+                        }
+                        is_boundary(q).then_some(q)
+                    } else {
+                        None
+                    };
+                    if let Some(end) = fd_end {
+                        idx = end;
+                        continue;
+                    }
+                    idx = after_amp;
                 }
                 while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
                     idx += 1;

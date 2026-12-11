@@ -161,7 +161,10 @@ pub(super) fn unwrap_command_program(words: &[String]) -> Option<(&str, &[String
             "env" => {
                 idx += 1;
                 while idx < words.len() {
-                    if words[idx] == "-u" || words[idx] == "-C" || words[idx] == "-S" {
+                    if matches!(
+                        words[idx].as_str(),
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S"
+                    ) {
                         idx += 2;
                     } else if words[idx].starts_with('-') || is_env_assignment_token(&words[idx]) {
                         idx += 1;
@@ -176,7 +179,7 @@ pub(super) fn unwrap_command_program(words: &[String]) -> Option<(&str, &[String
     None
 }
 
-fn is_env_assignment_token(token: &str) -> bool {
+pub(super) fn is_env_assignment_token(token: &str) -> bool {
     let Some((key, _)) = token.split_once('=') else {
         return false;
     };

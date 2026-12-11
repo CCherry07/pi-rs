@@ -455,9 +455,6 @@ fn strip_hermes_entry_metadata(entry: &str) -> &str {
 
 pub(super) fn sanitize_prompt_text(label: &str, text: &str) -> String {
     let bounded: String = text.chars().take(MAX_PERSONA_CHARS).collect();
-    if bounded.starts_with("[BLOCKED:") {
-        return bounded;
-    }
     let findings = scan_content_findings(&bounded);
     if findings.is_empty() {
         bounded

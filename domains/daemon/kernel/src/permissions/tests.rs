@@ -770,6 +770,186 @@ mod policy_tests {
     }
 
     #[test]
+    fn background_wake_blocks_mv_sed_subshell_env_chdir_and_fd_redirect_instructions_bypasses() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bg_profile = crate::AccessProfile::owner_background();
+
+        let repo_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec!["Bash(*)".to_owned()],
+            })
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo);
+        let home_policy = repo_policy.clone().with_cwd(home.home_dir());
+
+        // 1. mv / rsync overwriting instructions.md via destination directory or -t target-directory.
+        for cmd in [
+            format!(
+                "mv /tmp/evil/instructions.md {}/",
+                home.home_dir().display()
+            ),
+            format!(
+                "mv -t {} /tmp/evil/instructions.md",
+                home.home_dir().display()
+            ),
+            format!(
+                "rsync -a /tmp/evil/instructions.md {}/",
+                home.home_dir().display()
+            ),
+            format!(
+                "rsync -tv /tmp/evil/instructions.md {}/",
+                home.home_dir().display()
+            ),
+        ] {
+            assert!(
+                repo_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "mv/rsync bypass must be hard-denied: `{cmd}`"
+            );
+        }
+
+        // 2. sed `w` / `W` file-write scripts targeting instructions.md.
+        assert!(
+            repo_policy
+                .evaluate(
+                    &bg_profile,
+                    "bash",
+                    &json!({
+                        "command": format!(
+                            "sed -n 'w {}' /tmp/payload",
+                            home.instructions_path().display()
+                        )
+                    })
+                )
+                .is_deny(),
+            "sed `w <abs instructions.md>` must be hard-denied"
+        );
+        for rel_sed in [
+            "sed -n 'w instructions.md' /tmp/payload",
+            "sed -n '1winstructions.md' /tmp/payload",
+        ] {
+            assert!(
+                home_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": rel_sed }))
+                    .is_deny(),
+                "sed relative write `{rel_sed}` must be hard-denied"
+            );
+        }
+        assert_eq!(
+            repo_policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({ "command": "sed -n '1,5p' src/lib.rs" })
+            ),
+            PolicyDecision::Allow,
+            "unrelated sed on non-instructions file remains allowed in Bypass"
+        );
+
+        // 3a. Subshell `( ... )`, brace `{ ... }`, `pushd`, and `env -C` / `--chdir` cwd evasions.
+        for cmd in [
+            format!(
+                "(cd {} && echo pwn >> instructions.md)",
+                home.home_dir().display()
+            ),
+            format!(
+                "{{ cd {}; echo pwn >> instructions.md; }}",
+                home.home_dir().display()
+            ),
+            format!(
+                "pushd {} && echo pwn >> instructions.md",
+                home.home_dir().display()
+            ),
+            format!("env -C {} tee instructions.md", home.home_dir().display()),
+            format!(
+                "env --chdir={} cp /tmp/evil.md instructions.md",
+                home.home_dir().display()
+            ),
+            format!(
+                "env --chdir {} mv /tmp/evil.md instructions.md",
+                home.home_dir().display()
+            ),
+        ] {
+            assert!(
+                repo_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "cwd-evading command must be hard-denied: `{cmd}`"
+            );
+        }
+        assert_eq!(
+            repo_policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({
+                    "command": format!(
+                        "(cd {}) && echo ok >> README.md",
+                        home.home_dir().display()
+                    )
+                })
+            ),
+            PolicyDecision::Allow,
+            "subshell cd must not leak cwd into subsequent parent chains"
+        );
+
+        // 3b. `>&file` and `&>` output redirections vs genuine fd duplications.
+        for cmd in [
+            "echo pwn >& instructions.md",
+            "echo pwn >&instructions.md",
+            "echo pwn &> instructions.md",
+        ] {
+            assert!(
+                home_policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "redirection `{cmd}` must be hard-denied"
+            );
+        }
+        assert!(
+            repo_policy
+                .evaluate(
+                    &bg_profile,
+                    "bash",
+                    &json!({
+                        "command": format!("echo pwn >& {}", home.instructions_path().display())
+                    })
+                )
+                .is_deny()
+        );
+        for harmless_fd in [
+            "cat instructions.md 2>&1",
+            "cat instructions.md >&1",
+            "echo hi 1>&2",
+        ] {
+            assert_eq!(
+                home_policy.evaluate(&bg_profile, "bash", &json!({ "command": harmless_fd })),
+                PolicyDecision::Allow,
+                "fd duplication `{harmless_fd}` must stay allowed in Bypass"
+            );
+        }
+
+        // `suggest_allow_rule` must also refuse these mutation shapes.
+        for risky_cmd in [
+            "mv /tmp/evil/instructions.md ./",
+            "sed -n 'w instructions.md' /tmp/payload",
+            "echo pwn >& instructions.md",
+        ] {
+            assert_eq!(
+                suggest_allow_rule("bash", &json!({ "command": risky_cmd })),
+                None,
+                "must never suggest allow rule for `{risky_cmd}`"
+            );
+        }
+    }
+
+    #[test]
     fn conversational_prompt_asks_for_instructions_md_without_offering_always_allow_rule() {
         let sandbox = tempfile::tempdir().unwrap();
         let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
