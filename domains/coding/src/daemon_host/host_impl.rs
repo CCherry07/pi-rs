@@ -424,6 +424,26 @@ impl DaemonSessionHost for CodingDaemonSessionRunner {
     }
 
     async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() && trimmed != "latest" {
+            let cached_entries: Vec<_> = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            if let Some((session_id, cached)) = cached_entries.into_iter().find_map(|cached| {
+                let sid = cached.session.id();
+                (sid == trimmed || cached.thread.to_string() == trimmed).then_some((sid, cached))
+            }) {
+                let current = cached.session.current();
+                let was_running = !current.is_idle();
+                current.abort();
+                return Ok((session_id, was_running));
+            }
+        }
+
         let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache

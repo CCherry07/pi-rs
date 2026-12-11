@@ -48,6 +48,7 @@ pub const DEFAULT_IMAGE_ONLY_DEBOUNCE_MS: u64 = 0;
 pub const DEFAULT_ATTACHMENT_RETENTION_DAYS: u64 = 7;
 
 const STARTUP_BOT_INFO_TIMEOUT: Duration = Duration::from_secs(3);
+const ATTACHMENT_GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Interactive card rendering mode for live progress updates and replies.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -292,8 +293,10 @@ impl fmt::Debug for FeishuChannelPlugin {
 
 impl FeishuChannelPlugin {
     /// Validates `options` and constructs a ready-to-publish [`FeishuChannelPlugin`].
-    pub fn from_options(options: FeishuOptions) -> PrepareResult<Self> {
+    pub fn from_options(mut options: FeishuOptions) -> PrepareResult<Self> {
         options.validate()?;
+        options.channel_id = options.channel_id.trim().to_owned();
+        options.app_id = options.app_id.trim().to_owned();
         let auth = FeishuAuthClient::from_options(&options)
             .map_err(|err| PrepareError::InvalidOptions(err.to_string()))?;
         let attachments = FeishuAttachmentStore::from_options(&options);
@@ -353,22 +356,50 @@ impl ChannelPlugin for FeishuChannelPlugin {
         let _ = tokio::task::spawn_blocking(move || gc_store.gc_expired(now_ms)).await;
 
         if cancel.is_aborted() {
+            self.outbound.close_all_active_streaming_cards().await;
             return Ok(());
         }
 
         // 2. Best-effort bounded pre-warm of `bot_open_id` (non-fatal if offline at boot).
         tokio::select! {
-            _ = cancel.wait() => return Ok(()),
+            _ = cancel.wait() => {
+                self.outbound.close_all_active_streaming_cards().await;
+                return Ok(());
+            }
             _ = tokio::time::timeout(STARTUP_BOT_INFO_TIMEOUT, self.auth.bot_open_id()) => {}
         }
 
         if cancel.is_aborted() {
+            self.outbound.close_all_active_streaming_cards().await;
             return Ok(());
         }
 
-        // 3. Run the persistent Feishu outbound WebSocket long-connection loop until cancelled.
+        // 3. Periodic 24-hour attachment staging GC (Spec §5.6); torn down cleanly on exit.
+        let periodic_gc_store = self.attachments.clone();
+        let gc_cancel = cancel.clone();
+        let gc_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + ATTACHMENT_GC_INTERVAL,
+                ATTACHMENT_GC_INTERVAL,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = gc_cancel.wait() => break,
+                    _ = interval.tick() => {
+                        let store = periodic_gc_store.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store.gc_expired(current_unix_ms())
+                        })
+                        .await;
+                    }
+                }
+            }
+        });
+
+        // 4. Run the persistent Feishu outbound WebSocket long-connection loop until cancelled.
         let inbound = self.inbound.clone();
-        run_feishu_ws_loop(self.auth.clone(), cancel, move |frame| {
+        let ws_result = run_feishu_ws_loop(self.auth.clone(), cancel, move |frame| {
             let inbound = inbound.clone();
             let runtime = runtime.clone();
             async move {
@@ -377,7 +408,12 @@ impl ChannelPlugin for FeishuChannelPlugin {
                     .await
             }
         })
-        .await
+        .await;
+
+        gc_task.abort();
+        let _ = gc_task.await;
+        self.outbound.close_all_active_streaming_cards().await;
+        ws_result
     }
 
     async fn deliver(
@@ -693,8 +729,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         let options = FeishuOptions {
+            channel_id: "  feishu  ".to_owned(),
             domain: base_url,
-            app_id: "cli_plugin_test".to_owned(),
+            app_id: "  cli_plugin_test  ".to_owned(),
             app_secret: Some("sec_plugin_test".to_owned()),
             attachment_dir: Some(att_dir.clone()),
             attachment_retention_days: 0,
@@ -706,6 +743,7 @@ mod tests {
             .expect("enabled plugin");
         assert_eq!(plugin.id().as_str(), FEISHU_PLUGIN_ID);
         assert_eq!(plugin.channel_id(), FEISHU_CHANNEL_ID);
+        assert_eq!(plugin.auth.app_id(), "cli_plugin_test");
         assert_eq!(
             plugin.capabilities(),
             ChannelCapabilities {

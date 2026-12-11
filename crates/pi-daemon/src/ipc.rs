@@ -2896,4 +2896,138 @@ mod tests {
             "shutdown must not overwrite already-flushed AwaitingApproval with Interrupted: {appr_stages:?}"
         );
     }
+
+    #[tokio::test]
+    async fn recovered_assistant_error_and_abort_followed_by_clean_turn_complete_as_completed() {
+        use pi_core::{
+            AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
+            Usage,
+        };
+        use pi_plugin::channel::RunProgressStage;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let recorded_updates = Arc::new(Mutex::new(Vec::new()));
+        let channel = Arc::new(SlowTerminalChannelPlugin {
+            delay: Duration::from_millis(5),
+            in_progress_notify: Arc::new(tokio::sync::Notify::new()),
+            updates: Arc::clone(&recorded_updates),
+        });
+        let driver = Arc::new(ChannelPluginDriver::new(vec![channel]).unwrap());
+
+        let options = DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(10),
+            ..DaemonEngineOptions::default()
+        };
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let _ = client.status().await.expect("daemon ready");
+
+        let make_assistant = |stop_reason: StopReason, error_message: Option<&str>, text: &str| {
+            Box::new(Message::Assistant(Arc::new(AssistantMessage {
+                duration_ms: None,
+                thinking_level: None,
+                provider_thinking_level: None,
+                content: vec![ContentBlock::Text(TextContent {
+                    text: text.to_owned(),
+                    text_signature: None,
+                })],
+                api: "openai-completions".to_owned(),
+                provider: ProviderId::new("test"),
+                model: ModelId::new("test-model"),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason,
+                error_message: error_message.map(str::to_owned),
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp_ms: 1_000,
+            })))
+        };
+
+        // 1. Assistant StopReason::Error recovered by a subsequent clean StopReason::Stop -> Completed.
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-recover-err".to_owned(),
+            claim_id: Some("claim-recover-err".to_owned()),
+            thread: Some(ThreadKey::new("slow-progress", "chat-recover-err")),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::MessageAdded {
+            session_id: "sess-recover-err".to_owned(),
+            message: make_assistant(StopReason::Error, Some("transient 503"), ""),
+        });
+        host.emit(DaemonLiveEvent::MessageAdded {
+            session_id: "sess-recover-err".to_owned(),
+            message: make_assistant(StopReason::Stop, None, "Recovered cleanly"),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-recover-err".to_owned(),
+            claim_id: Some("claim-recover-err".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        // 2. Assistant StopReason::Aborted followed by a subsequent clean StopReason::Stop -> Completed.
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-recover-abort".to_owned(),
+            claim_id: Some("claim-recover-abort".to_owned()),
+            thread: Some(ThreadKey::new("slow-progress", "chat-recover-abort")),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::MessageAdded {
+            session_id: "sess-recover-abort".to_owned(),
+            message: make_assistant(StopReason::Aborted, None, ""),
+        });
+        host.emit(DaemonLiveEvent::MessageAdded {
+            session_id: "sess-recover-abort".to_owned(),
+            message: make_assistant(StopReason::Stop, None, "Completed on retry"),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-recover-abort".to_owned(),
+            claim_id: Some("claim-recover-abort".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (err_stage, abort_stage) = {
+                let guard = recorded_updates.lock().unwrap();
+                let err_stage = guard
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| t.run_id == "claim-recover-err")
+                    .map(|(_, v, _)| v.stage);
+                let abort_stage = guard
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| t.run_id == "claim-recover-abort")
+                    .map(|(_, v, _)| v.stage);
+                (err_stage, abort_stage)
+            };
+            if err_stage == Some(RunProgressStage::Completed)
+                && abort_stage == Some(RunProgressStage::Completed)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected both recovered runs to finish as Completed, got err={err_stage:?}, abort={abort_stage:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
 }

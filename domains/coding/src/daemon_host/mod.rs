@@ -1584,7 +1584,20 @@ impl CodingDaemonSessionRunner {
             }
         };
 
-        let all_approvals_after = self.approvals.list_approvals(Some(&session_id))?;
+        let all_approvals_after = match self.approvals.list_approvals(Some(&session_id)) {
+            Ok(approvals) => approvals,
+            Err(err) => {
+                if let Some(ref sink) = active_live_sink {
+                    sink(pi_daemon::DaemonLiveEvent::RunFinished {
+                        session_id: session_id.clone(),
+                        claim_id: Some(claim.claim_id.clone()),
+                        deferred_for_approval: false,
+                        error: Some(err.to_string()),
+                    });
+                }
+                return Err(err);
+            }
+        };
         let deferred_for_approval = all_approvals_after.len() > approvals_before;
         let finish_error = if deferred_for_approval {
             None

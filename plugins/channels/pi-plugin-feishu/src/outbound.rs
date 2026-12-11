@@ -30,6 +30,9 @@ use crate::{FeishuCardMode, FeishuOptions};
 const PATCH_MIN_THROTTLE_MS: u64 = 1_000;
 /// Bounded uncancelled timeout for best-effort `streaming_mode: false` cleanup calls.
 const STREAMING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total bounded budget for closing all active CardKit streaming cards during channel shutdown/reload
+/// so cleanup fits cleanly inside `DaemonEngineOptions::channel_drain_timeout` (5s default).
+const SHUTDOWN_STREAMING_CLOSE_BUDGET: Duration = Duration::from_millis(3_500);
 /// Maximum window during which a `Completed` progress card may be replaced in-place by an
 /// arriving `DirectReply` (prevents silent-run cards from being overwritten hours later).
 const COMPLETED_SLOT_REUSE_TTL: Duration = Duration::from_secs(30);
@@ -42,6 +45,9 @@ const CARDKIT_PERMISSION_CODES: &[i64] = &[
     99_991_671, // No permission / scope mismatch
     99_991_679, // Unauthorized scope
 ];
+/// Feishu `/im/v1/messages/:id/reply` error codes indicating `reply_in_thread: true` is
+/// unsupported for this chat/message; retry once with `reply_in_thread: false`.
+const REPLY_IN_THREAD_UNSUPPORTED_CODES: &[i64] = &[230_071, 230_072];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveCardMode {
@@ -68,8 +74,8 @@ impl ActiveProgressCard {
         self.sequence
     }
 
-    fn is_expired_completed(&self) -> bool {
-        self.completed && self.last_update_at.elapsed() > COMPLETED_SLOT_REUSE_TTL
+    fn is_expired_completed(&self, ttl: Duration) -> bool {
+        self.completed && self.last_update_at.elapsed() > ttl
     }
 }
 
@@ -90,6 +96,8 @@ struct OutboundShared {
     inbound: FeishuInboundRouter,
     fallback_to_patch: AtomicBool,
     thread_slots: StdMutex<HashMap<ThreadKey, Arc<AsyncMutex<ThreadProgressSlot>>>>,
+    #[cfg(test)]
+    completed_slot_ttl: StdMutex<Duration>,
 }
 
 /// Handles Feishu outbound card/file delivery and CardKit v1 (+ PATCH auto-fallback) streaming updates.
@@ -113,8 +121,91 @@ impl FeishuOutbound {
                 inbound,
                 fallback_to_patch: AtomicBool::new(false),
                 thread_slots: StdMutex::new(HashMap::new()),
+                #[cfg(test)]
+                completed_slot_ttl: StdMutex::new(COMPLETED_SLOT_REUSE_TTL),
             }),
         }
+    }
+
+    /// Best-effort closes `streaming_mode: false` on all open CardKit progress cards across threads
+    /// within a bounded total budget (leaving `slot.active` intact so an in-flight `DirectReply`
+    /// drain can still replace the card in-place). Zero HTTP calls when idle.
+    pub(crate) async fn close_all_active_streaming_cards(&self) {
+        let slots: Vec<Arc<AsyncMutex<ThreadProgressSlot>>> = {
+            let guard = self
+                .shared
+                .thread_slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect()
+        };
+        if slots.is_empty() {
+            return;
+        }
+
+        let deadline = Instant::now() + SHUTDOWN_STREAMING_CLOSE_BUDGET;
+        for slot_arc in slots {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(mut slot) = tokio::time::timeout(remaining, slot_arc.lock()).await else {
+                break;
+            };
+            let Some(active) = slot.active.as_mut() else {
+                continue;
+            };
+            if active.mode != ActiveCardMode::CardKit || active.streaming_closed {
+                continue;
+            }
+            let Some(card_id) = active.card_id.clone() else {
+                continue;
+            };
+            let Some(call_remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if call_remaining.is_zero() {
+                break;
+            }
+            let close_seq = active.next_sequence();
+            if self
+                .cardkit_close_streaming_mode_with_timeout(
+                    &card_id,
+                    close_seq,
+                    call_remaining.min(STREAMING_CLOSE_TIMEOUT),
+                )
+                .await
+                .is_ok()
+            {
+                active.streaming_closed = true;
+            }
+        }
+    }
+
+    fn completed_slot_reuse_ttl(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self
+                .shared
+                .completed_slot_ttl
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            COMPLETED_SLOT_REUSE_TTL
+        }
+    }
+
+    #[cfg(test)]
+    fn set_completed_slot_ttl_for_test(&self, ttl: Duration) {
+        *self
+            .shared
+            .completed_slot_ttl
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ttl;
     }
 
     /// Updates (or initializes / finalizes) an in-place live progress card for `target.thread`.
@@ -371,7 +462,7 @@ impl FeishuOutbound {
 
         // Update existing active progress card for this run.
         if let Some(active) = slot.active.as_mut() {
-            if active.streaming_closed {
+            if active.streaming_closed || active.completed {
                 return Ok(());
             }
             let throttle = self.effective_throttle(active.mode);
@@ -522,8 +613,9 @@ impl FeishuOutbound {
         let first_chunk = chunks.first().map(String::as_str).unwrap_or_default();
         let first_card = build_final_reply_card_json(delivery, first_chunk, images);
 
+        let completed_ttl = self.completed_slot_reuse_ttl();
         let reusable_active = match slot.active.take() {
-            Some(mut active) if active.is_expired_completed() => {
+            Some(mut active) if active.is_expired_completed(completed_ttl) => {
                 // Expired Completed slot (e.g. from a prior SilentRun): do not overwrite ancient
                 // history; best-effort close if a prior PATCH /settings failed before discarding.
                 if active.mode == ActiveCardMode::CardKit
@@ -569,12 +661,19 @@ impl FeishuOutbound {
 
                     match (replace_res, close_res) {
                         (Err(err), _) => {
-                            if !active.streaming_closed {
+                            let delivery_err = err.to_delivery_error();
+                            if !active.streaming_closed
+                                || matches!(
+                                    delivery_err,
+                                    ChannelDeliveryError::Retryable { .. }
+                                        | ChannelDeliveryError::Aborted
+                                )
+                            {
                                 active.completed = true;
                                 active.last_update_at = Instant::now();
                                 slot.active = Some(active);
                             }
-                            return Err(err.to_delivery_error());
+                            return Err(delivery_err);
                         }
                         (Ok(()), Err(err)) => {
                             active.completed = true;
@@ -586,9 +685,24 @@ impl FeishuOutbound {
                     }
                 }
                 ActiveCardMode::Patch => {
-                    self.patch_im_message_card(&active.message_id, &first_card, signal)
+                    if let Err(err) = self
+                        .patch_im_message_card(&active.message_id, &first_card, signal)
                         .await
-                        .map_err(|err| err.to_delivery_error())?;
+                    {
+                        let delivery_err = err.to_delivery_error();
+                        if !active.streaming_closed
+                            || matches!(
+                                delivery_err,
+                                ChannelDeliveryError::Retryable { .. }
+                                    | ChannelDeliveryError::Aborted
+                            )
+                        {
+                            active.completed = true;
+                            active.last_update_at = Instant::now();
+                            slot.active = Some(active);
+                        }
+                        return Err(delivery_err);
+                    }
                     active.message_id
                 }
             }
@@ -804,6 +918,16 @@ impl FeishuOutbound {
         card_id: &str,
         sequence: i32,
     ) -> Result<(), FeishuApiError> {
+        self.cardkit_close_streaming_mode_with_timeout(card_id, sequence, STREAMING_CLOSE_TIMEOUT)
+            .await
+    }
+
+    async fn cardkit_close_streaming_mode_with_timeout(
+        &self,
+        card_id: &str,
+        sequence: i32,
+        timeout: Duration,
+    ) -> Result<(), FeishuApiError> {
         let url = build_api_url(
             &self.shared.auth,
             &["open-apis", "cardkit", "v1", "cards", card_id, "settings"],
@@ -822,7 +946,7 @@ impl FeishuOutbound {
         });
 
         match tokio::time::timeout(
-            STREAMING_CLOSE_TIMEOUT,
+            timeout,
             self.shared
                 .auth
                 .request_json(Method::PATCH, url, Some(&body), None),
@@ -845,7 +969,7 @@ impl FeishuOutbound {
         content: &str,
         signal: &AbortSignal,
     ) -> Result<String, FeishuApiError> {
-        let (url, body) = match *dest {
+        let payload = match *dest {
             MessageDestination::ReplyInThread(root_msg_id) => {
                 let url = build_api_url(
                     &self.shared.auth,
@@ -857,7 +981,31 @@ impl FeishuOutbound {
                     "reply_in_thread": true,
                     "uuid": Uuid::now_v7().to_string(),
                 });
-                (url, body)
+                match self
+                    .shared
+                    .auth
+                    .request_json(Method::POST, url.clone(), Some(&body), Some(signal))
+                    .await
+                {
+                    Ok(payload) => payload,
+                    Err(err)
+                        if err.api_code().is_some_and(|code| {
+                            REPLY_IN_THREAD_UNSUPPORTED_CODES.contains(&code)
+                        }) =>
+                    {
+                        let fallback_body = json!({
+                            "msg_type": msg_type,
+                            "content": content,
+                            "reply_in_thread": false,
+                            "uuid": Uuid::now_v7().to_string(),
+                        });
+                        self.shared
+                            .auth
+                            .request_json(Method::POST, url, Some(&fallback_body), Some(signal))
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             MessageDestination::Chat(chat_id) => {
                 let mut url =
@@ -870,15 +1018,12 @@ impl FeishuOutbound {
                     "content": content,
                     "uuid": Uuid::now_v7().to_string(),
                 });
-                (url, body)
+                self.shared
+                    .auth
+                    .request_json(Method::POST, url, Some(&body), Some(signal))
+                    .await?
             }
         };
-
-        let payload = self
-            .shared
-            .auth
-            .request_json(Method::POST, url, Some(&body), Some(signal))
-            .await?;
 
         payload
             .get("data")
@@ -950,6 +1095,7 @@ impl FeishuOutbound {
     }
 
     fn prune_idle_slots_if_needed(&self) {
+        let completed_ttl = self.completed_slot_reuse_ttl();
         let mut guard = self
             .shared
             .thread_slots
@@ -966,7 +1112,7 @@ impl FeishuOutbound {
                 .try_lock()
                 .map(|slot| {
                     slot.active.as_ref().is_some_and(|active| {
-                        !(active.streaming_closed && active.is_expired_completed())
+                        !(active.streaming_closed && active.is_expired_completed(completed_ttl))
                     })
                 })
                 .unwrap_or(true)
@@ -1118,7 +1264,9 @@ mod tests {
         cardkit_permission_denied: Arc<AtomicBool>,
         next_cardkit_create_error: Arc<Mutex<Option<(StatusCode, Value)>>>,
         fail_put_card: Arc<AtomicBool>,
+        next_put_card_error: Arc<Mutex<Option<(StatusCode, Value)>>>,
         fail_next_settings_patch: Arc<AtomicBool>,
+        next_patch_message_error: Arc<Mutex<Option<(StatusCode, Value)>>>,
         next_send_error: Arc<Mutex<Option<MockSendError>>>,
     }
 
@@ -1220,6 +1368,11 @@ mod tests {
                                 body,
                             )
                             .await;
+                        if let Some((status, payload)) =
+                            state.next_put_card_error.lock().await.take()
+                        {
+                            return (status, Json(payload));
+                        }
                         if state.fail_put_card.load(Ordering::SeqCst) {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1340,6 +1493,11 @@ mod tests {
                                 body,
                             )
                             .await;
+                        if let Some((status, payload)) =
+                            state.next_patch_message_error.lock().await.take()
+                        {
+                            return (status, Json(payload));
+                        }
                         (StatusCode::OK, Json(json!({ "code": 0, "msg": "ok" })))
                     },
                 ),
@@ -2235,13 +2393,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate time advancing beyond the Completed reuse TTL (e.g., 60s later after a silent run).
-        {
-            let slot_arc = outbound.thread_slot(&thread);
-            let mut slot = slot_arc.lock().await;
-            let active = slot.active.as_mut().expect("completed slot retained");
-            active.last_update_at = Instant::now() - Duration::from_secs(60);
-        }
+        // Configure a short Completed reuse TTL and wait for it to expire without subtracting from
+        // `Instant::now()` (which can underflow on freshly booted VMs/containers).
+        outbound.set_completed_slot_ttl_for_test(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let receipt = outbound
             .deliver(
@@ -2441,5 +2596,365 @@ mod tests {
         let settings_json: Value =
             serde_json::from_str(settings_calls[1].body["settings"].as_str().unwrap()).unwrap();
         assert_eq!(settings_json["config"]["streaming_mode"], false);
+    }
+
+    #[tokio::test]
+    async fn reply_in_thread_retries_once_with_reply_in_thread_false_on_230071_and_230072() {
+        for (idx, api_code) in [230_071i64, 230_072i64].into_iter().enumerate() {
+            let state = MockOutboundState::default();
+            let base_url = spawn_mock_outbound_server(state.clone()).await;
+            let tmp = TempTestDir::new(&format!("reply-fallback-{api_code}"));
+            let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+            let (_abort, signal) = AbortHandle::new();
+
+            *state.next_send_error.lock().await = Some(MockSendError {
+                status: StatusCode::BAD_REQUEST,
+                retry_after: None,
+                payload: json!({
+                    "code": api_code,
+                    "msg": "reply_in_thread is not supported in this chat"
+                }),
+            });
+
+            let root_msg = format!("om_root_{idx}");
+            let thread = ThreadKey::thread("feishu", "oc_plain_group", root_msg.clone());
+            let receipt = outbound
+                .deliver(
+                    OutboundDelivery::new(
+                        format!("del-fallback-{api_code}"),
+                        thread,
+                        OutboundLevel::DirectReply,
+                        "Fallback quote reply succeeds",
+                    ),
+                    signal,
+                )
+                .await
+                .expect("230071/230072 should retry once with reply_in_thread: false");
+            assert_eq!(receipt.external_message_id.as_deref(), Some("om_reply_1"));
+
+            let expected_path = format!("/open-apis/im/v1/messages/{root_msg}/reply");
+            let reply_calls: Vec<RecordedCall> = state
+                .calls()
+                .await
+                .into_iter()
+                .filter(|c| c.method == "POST" && c.path == expected_path)
+                .collect();
+            assert_eq!(
+                reply_calls.len(),
+                2,
+                "expected primary reply_in_thread=true followed by single fallback retry for code {api_code}"
+            );
+            assert_eq!(reply_calls[0].body["reply_in_thread"], true);
+            assert_eq!(reply_calls[1].body["reply_in_thread"], false);
+            let uuid_1 = reply_calls[0].body["uuid"].as_str().unwrap();
+            let uuid_2 = reply_calls[1].body["uuid"].as_str().unwrap();
+            assert_ne!(
+                uuid_1, uuid_2,
+                "fallback retry MUST generate a fresh uuid distinct from the failed attempt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_all_active_streaming_cards_closes_open_cardkit_and_is_noop_when_idle() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("close-all-streaming");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        let (_abort, signal) = AbortHandle::new();
+
+        // 1. Idle outbound -> zero HTTP calls.
+        outbound.close_all_active_streaming_cards().await;
+        assert!(
+            state.calls().await.is_empty(),
+            "close_all_active_streaming_cards must perform zero HTTP calls when idle"
+        );
+
+        // 2. Open CardKit progress card -> closed with `streaming_mode: false`, slot stays intact!
+        let thread = ThreadKey::new("feishu", "oc_reload_close");
+        let target = LiveProgressTarget {
+            thread: thread.clone(),
+            external_message_id: None,
+            run_id: "run-reload-1".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Still working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        outbound.close_all_active_streaming_cards().await;
+
+        let settings_calls: Vec<RecordedCall> = state
+            .calls()
+            .await
+            .into_iter()
+            .filter(|c| {
+                c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_1/settings"
+            })
+            .collect();
+        assert_eq!(settings_calls.len(), 1);
+        let settings_json: Value =
+            serde_json::from_str(settings_calls[0].body["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(settings_json["config"]["streaming_mode"], false);
+
+        // Calling again when already closed performs zero additional HTTP calls.
+        let count_after_close = state.calls().await.len();
+        outbound.close_all_active_streaming_cards().await;
+        assert_eq!(state.calls().await.len(), count_after_close);
+
+        // 3. Subsequent `DirectReply` during shutdown drain still replaces `om_sent_1` in-place
+        //    without sending a duplicate message or redundant `PATCH /settings`!
+        let receipt = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-after-reload-close",
+                    thread,
+                    OutboundLevel::DirectReply,
+                    "Drained final reply",
+                ),
+                signal,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.external_message_id.as_deref(), Some("om_sent_1"));
+
+        let calls = state.calls().await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+                .count(),
+            1,
+            "DirectReply after close_all_active_streaming_cards must replace in-place"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| {
+                    c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_1/settings"
+                })
+                .count(),
+            1,
+            "streaming_closed already latched -> must not repeat PATCH /settings"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_reply_restores_slot_on_retryable_replace_errors_in_cardkit_and_patch_modes() {
+        // --- Part A: CardKit Order B (Completed already closed streaming_mode: false), then PUT /cards/:id gets 503 ---
+        {
+            let state = MockOutboundState::default();
+            let base_url = spawn_mock_outbound_server(state.clone()).await;
+            let tmp = TempTestDir::new("dr-retry-cardkit-503");
+            let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+            let (_abort, signal) = AbortHandle::new();
+
+            let thread = ThreadKey::new("feishu", "oc_dr_503_ck");
+            let target = LiveProgressTarget {
+                thread: thread.clone(),
+                external_message_id: None,
+                run_id: "run-dr-503-ck".to_owned(),
+            };
+
+            outbound
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::Thinking,
+                        headline: Some("Thinking".to_owned()),
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await
+                .unwrap();
+            outbound
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::Completed,
+                        headline: Some("Completed".to_owned()),
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await
+                .unwrap();
+
+            // Inject transient 503 on PUT /cardkit/v1/cards/card_1.
+            *state.next_put_card_error.lock().await = Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "code": 503, "msg": "upstream unavailable" }),
+            ));
+            let err = outbound
+                .deliver(
+                    OutboundDelivery::new(
+                        "del-ck-503",
+                        thread.clone(),
+                        OutboundLevel::DirectReply,
+                        "Final CardKit answer",
+                    ),
+                    signal.clone(),
+                )
+                .await
+                .expect_err("503 PUT /cards/:id must return Retryable");
+            assert!(matches!(err, ChannelDeliveryError::Retryable { .. }));
+
+            // Late non-terminal update must be ignored while `active.completed == true`.
+            let calls_before_late = state.calls().await.len();
+            outbound
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::StreamingResponse,
+                        assistant_preview: Some("late stale delta".to_owned()),
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                state.calls().await.len(),
+                calls_before_late,
+                "non-terminal progress must be ignored once active.completed is set"
+            );
+
+            // Retry DirectReply -> must replace om_sent_1 in-place with ZERO duplicate POST /im/v1/messages!
+            let receipt = outbound
+                .deliver(
+                    OutboundDelivery::new(
+                        "del-ck-503",
+                        thread,
+                        OutboundLevel::DirectReply,
+                        "Final CardKit answer",
+                    ),
+                    signal,
+                )
+                .await
+                .expect("retried CardKit DirectReply succeeds");
+            assert_eq!(receipt.external_message_id.as_deref(), Some("om_sent_1"));
+
+            let calls = state.calls().await;
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+                    .count(),
+                1,
+                "CardKit retryable PUT error must NOT cause a duplicate POST /im/v1/messages"
+            );
+        }
+
+        // --- Part B: PATCH mode, PATCH /im/v1/messages/:id gets 429 -> retry replaces om_sent_1 in-place ---
+        {
+            let state = MockOutboundState::default();
+            let base_url = spawn_mock_outbound_server(state.clone()).await;
+            let tmp = TempTestDir::new("dr-retry-patch-429");
+            let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::Patch, 0);
+            let (_abort, signal) = AbortHandle::new();
+
+            let thread = ThreadKey::new("feishu", "oc_dr_429_patch");
+            let target = LiveProgressTarget {
+                thread: thread.clone(),
+                external_message_id: None,
+                run_id: "run-dr-429-patch".to_owned(),
+            };
+
+            outbound
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::Thinking,
+                        headline: Some("Thinking".to_owned()),
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await
+                .unwrap();
+
+            // Inject transient 429 on PATCH /im/v1/messages/om_sent_1.
+            *state.next_patch_message_error.lock().await = Some((
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "code": 99991400, "msg": "rate limited" }),
+            ));
+            let err = outbound
+                .deliver(
+                    OutboundDelivery::new(
+                        "del-patch-429",
+                        thread.clone(),
+                        OutboundLevel::DirectReply,
+                        "Final PATCH answer",
+                    ),
+                    signal.clone(),
+                )
+                .await
+                .expect_err("429 PATCH /im/v1/messages/:id must return Retryable");
+            assert!(matches!(err, ChannelDeliveryError::Retryable { .. }));
+
+            // Late non-terminal progress must be skipped because `active.completed` was set on restore.
+            let calls_before_late = state.calls().await.len();
+            outbound
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::StreamingResponse,
+                        assistant_preview: Some("stale patch delta".to_owned()),
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                state.calls().await.len(),
+                calls_before_late,
+                "PATCH mode non-terminal progress must be ignored once active.completed is set"
+            );
+
+            // Retry DirectReply -> replaces om_sent_1 in-place with ZERO duplicate POST /im/v1/messages!
+            let receipt = outbound
+                .deliver(
+                    OutboundDelivery::new(
+                        "del-patch-429",
+                        thread,
+                        OutboundLevel::DirectReply,
+                        "Final PATCH answer",
+                    ),
+                    signal,
+                )
+                .await
+                .expect("retried PATCH DirectReply succeeds");
+            assert_eq!(receipt.external_message_id.as_deref(), Some("om_sent_1"));
+
+            let calls = state.calls().await;
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+                    .count(),
+                1,
+                "PATCH retryable error must NOT cause a duplicate POST /im/v1/messages"
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(
+                        |c| c.method == "PATCH" && c.path == "/open-apis/im/v1/messages/om_sent_1"
+                    )
+                    .count(),
+                2,
+                "expected failed PATCH followed by successful retry PATCH"
+            );
+        }
     }
 }

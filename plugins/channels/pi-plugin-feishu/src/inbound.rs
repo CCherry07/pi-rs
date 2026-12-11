@@ -213,7 +213,11 @@ impl FeishuInboundRouter {
                 "group" => {
                     let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
                     let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
-                    let bot_id = self.resolve_bot_open_id_bounded().await;
+                    let bot_id = if message.mentions.is_empty() {
+                        self.shared.auth.cached_bot_open_id().await
+                    } else {
+                        self.resolve_bot_open_id_bounded().await
+                    };
                     let mentioned_bot = bot_id
                         .as_deref()
                         .is_some_and(|id| mentions_include_open_id(&message.mentions, id));
@@ -1272,11 +1276,15 @@ fn resolve_card_thread_key(
     open_chat_id: Option<&str>,
     default_channel_id: &str,
 ) -> Option<ThreadKey> {
-    let channel_id = action_value
+    let canonical_channel_id = default_channel_id.trim();
+    if let Some(provided_channel_id) = action_value
         .get("channel_id")
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)))
-        .unwrap_or(default_channel_id);
+        && provided_channel_id != canonical_channel_id
+    {
+        return None;
+    }
     let conversation_id = action_value
         .get("conversation_id")
         .and_then(Value::as_str)
@@ -1288,8 +1296,8 @@ fn resolve_card_thread_key(
         .and_then(|s| non_empty_trimmed(Some(s)));
 
     Some(match thread_id {
-        Some(tid) => ThreadKey::thread(channel_id, conversation_id, tid),
-        None => ThreadKey::new(channel_id, conversation_id),
+        Some(tid) => ThreadKey::thread(canonical_channel_id, conversation_id, tid),
+        None => ThreadKey::new(canonical_channel_id, conversation_id),
     })
 }
 
@@ -1522,6 +1530,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockInboundServerState {
         resource_hits: Arc<AtomicUsize>,
+        bot_info_hits: Arc<AtomicUsize>,
     }
 
     async fn spawn_mock_inbound_server(state: MockInboundServerState) -> String {
@@ -1539,7 +1548,8 @@ mod tests {
             )
             .route(
                 "/open-apis/bot/v3/info",
-                get(|| async {
+                get(|State(state): State<MockInboundServerState>| async move {
+                    state.bot_info_hits.fetch_add(1, Ordering::SeqCst);
                     Json(json!({
                         "code": 0,
                         "msg": "ok",
@@ -2345,6 +2355,35 @@ mod tests {
             }
         );
 
+        // 7b. Cross-channel spoofed `channel_id` (e.g. "local-webhook") -> warning toast without card & 0 admit calls.
+        let spoofed_channel_payload = make_card_event(
+            "ev_card_spoofed_channel",
+            "ou_owner",
+            json!({
+                "kind": "approval",
+                "approval_id": "appr-spoof-1",
+                "decision": "approve",
+                "channel_id": "local-webhook",
+                "conversation_id": "oc_p2p"
+            }),
+            Value::Null,
+        );
+        let out = router
+            .handle_ws_data_frame(MESSAGE_TYPE_CARD, &spoofed_channel_payload, &runtime)
+            .await;
+        assert_eq!(out.code, 200);
+        let data = out.data_json.expect("spoofed channel_id must return toast");
+        assert_eq!(data["toast"]["type"], "warning");
+        assert!(
+            data.get("card").is_none(),
+            "cross-channel spoofed card action must NOT return a card update: {data}"
+        );
+        assert_eq!(
+            inbox.len().await,
+            0,
+            "cross-channel spoofed card action must NOT call runtime.admit"
+        );
+
         // 8. Non-JSON / unknown / malformed action.value and corrupt payload -> synchronous warning toast, 0 admit calls, no panic.
         let bad_cases = vec![
             make_card_event("ev_bad_1", "ou_owner", json!("not-valid-json"), Value::Null),
@@ -2613,6 +2652,50 @@ mod tests {
                     session_id: "sess-99".to_owned()
                 }
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn unmentioned_group_message_skips_bot_info_http_probe() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state.clone()).await;
+        let tmp = TempTestDir::new("inbound-skip-bot-probe");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_skip_probe".to_owned(),
+            app_secret: Some("sec_skip_probe".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // Cold bot_open_id cache + group message with empty mentions must NOT call `/open-apis/bot/v3/info`.
+        let unmentioned = make_message_event(
+            "ev_grp_unmentioned_cold",
+            "user",
+            "ou_chatter",
+            "oc_grp_busy",
+            "group",
+            "om_grp_chatter_1",
+            None,
+            "text",
+            json!({ "text": "anyone up for lunch?" }),
+            json!([]),
+        );
+        let outcome = router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unmentioned, &runtime)
+            .await;
+        assert_eq!(outcome.code, 200);
+        assert_eq!(inbox.len().await, 0);
+        assert_eq!(
+            server_state.bot_info_hits.load(Ordering::SeqCst),
+            0,
+            "unmentioned group message must skip /open-apis/bot/v3/info HTTP probe"
         );
     }
 }

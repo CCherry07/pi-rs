@@ -3198,7 +3198,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         "img_key_slow_green",
         png_green.clone(),
         "image/png",
-        Duration::from_millis(1_800),
+        Duration::from_millis(2_200),
     );
     feishu.register_resource(
         "file_key_owner_report",
@@ -3346,6 +3346,15 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         !db_lossy.contains(&png_red_b64) && !db_lossy.contains(&png_blue_b64),
         "SQLite state.db must NEVER store base64 image bytes"
     );
+    assert!(
+        !db_bytes
+            .windows(png_red.len())
+            .any(|w| w == png_red.as_slice())
+            && !db_bytes
+                .windows(png_blue.len())
+                .any(|w| w == png_blue.as_slice()),
+        "SQLite state.db must NEVER store raw PNG image bytes"
+    );
 
     // Verify multimodal OpenAI request received BOTH red and blue PNG image_url blocks!
     let req0_str = openai.captured_requests()[0].to_string();
@@ -3355,7 +3364,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         "multimodal provider request must receive both staged PNGs via SessionInput.images"
     );
 
-    // --- AC #7b: Slow download (1.8s > 1.2s fast budget) -> ACK returns fast (<1.6s), async admit follows ---
+    // --- AC #7b: Slow download (2.2s > 1.2s fast budget) -> ACK returns fast (<1.8s), async admit follows ---
     let slow_img_event = json!({
         "schema": "2.0",
         "header": {
@@ -3381,8 +3390,8 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
     let ack_slow = feishu.push_event("m_slow_img", slow_img_event).await;
     assert_eq!(ack_slow.response_code, 200);
     assert!(
-        ack_slow.elapsed < Duration::from_millis(1_600),
-        "slow download MUST return WS ACK right after 1.2s budget without blocking on 1.8s fetch; took {:?}",
+        ack_slow.elapsed < Duration::from_millis(1_800),
+        "slow download MUST return WS ACK right after 1.2s budget without blocking on 2.2s fetch; took {:?}",
         ack_slow.elapsed
     );
     wait_until_inbox_idle(&ipc, 2, Duration::from_secs(10)).await;

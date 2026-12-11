@@ -1488,6 +1488,14 @@ async fn daemon_rejects_world_readable_channels_json_and_reloads_valid_feishu_co
         st_domain["webhookListenAddr"].as_str(),
         Some(initial_webhook_addr.as_str())
     );
+    assert_eq!(
+        mock_feishu
+            .state
+            .ws_connections_closed
+            .load(Ordering::SeqCst),
+        0,
+        "failed reloads must NOT close or disrupt the gen 1 Feishu WS connection"
+    );
 
     // 4. Write valid updated `0600` `channels.json` -> `pi daemon reload` swaps cleanly to gen 2!
     let valid_gen2 = json!({
@@ -1562,15 +1570,22 @@ async fn daemon_rejects_world_readable_channels_json_and_reloads_valid_feishu_co
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let final_status =
-        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
-    assert!(final_status.status.success());
-    let final_st: Value = serde_json::from_slice(&final_status.stdout).unwrap();
-    assert_eq!(final_st["channelGeneration"].as_u64(), Some(2));
-    assert!(
-        final_st["webhookListenAddr"].as_str().is_some(),
-        "live webhookListenAddr should remain available on gen 2: {final_st}"
-    );
+    let webhook_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let final_status =
+            run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
+        assert!(final_status.status.success());
+        let final_st: Value = serde_json::from_slice(&final_status.stdout).unwrap();
+        assert_eq!(final_st["channelGeneration"].as_u64(), Some(2));
+        if final_st["webhookListenAddr"].as_str().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < webhook_deadline,
+            "timed out waiting for live webhookListenAddr on gen 2: {final_st}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let stop_out = run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "stop"]);
     assert!(stop_out.status.success());

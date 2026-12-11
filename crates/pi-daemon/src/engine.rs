@@ -176,7 +176,22 @@ impl InboxSink for NotifyingInboxSink {
                 action: ControlAction::Interrupt
             }
         )
-        .then(|| envelope.thread.to_string());
+        .then(|| {
+            let trimmed_channel = envelope.thread.channel_id.trim();
+            let trimmed_conversation = envelope.thread.conversation_id.trim();
+            match envelope
+                .thread
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                Some(thread_id) => {
+                    ThreadKey::thread(trimmed_channel, trimmed_conversation, thread_id).to_string()
+                }
+                None => ThreadKey::new(trimmed_channel, trimmed_conversation).to_string(),
+            }
+        });
         let outcome = match DurableInbox::admit(&self.inbox, envelope, now_ms) {
             Ok(outcome) => outcome,
             Err(DaemonError::InvalidInput(message)) => {
@@ -1351,11 +1366,16 @@ async fn handle_live_progress_event(
                     .saturating_add(assistant.usage.total_tokens);
                 if assistant.stop_reason == StopReason::Aborted {
                     run.interrupted = true;
+                    run.last_assistant_error = None;
                 } else if assistant.stop_reason == StopReason::Error {
+                    run.interrupted = false;
                     run.last_assistant_error = assistant
                         .error_message
                         .clone()
                         .or_else(|| Some("assistant error".to_owned()));
+                } else {
+                    run.interrupted = false;
+                    run.last_assistant_error = None;
                 }
                 if run.assistant_preview.is_empty() {
                     let fallback_text: String = assistant
@@ -1665,5 +1685,206 @@ fn build_finished_tool_card(
         body,
         footer: None,
         collapsible: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct InterruptSpyHost {
+        interrupted_targets: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for InterruptSpyHost {
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            Ok(HostClaimOutcome {
+                claim_id: claim.claim_id,
+                thread: claim.thread,
+                session_id: "sess-spy".to_owned(),
+                session_jsonl_path: None,
+                active_cwd: PathBuf::from("/tmp"),
+                active_workspace: None,
+                deferred_for_approval: false,
+                diagnostics: Vec::new(),
+            })
+        }
+
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+
+        fn active_in_memory_session_count(&self) -> usize {
+            0
+        }
+
+        fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+            None
+        }
+
+        async fn list_sessions(
+            &self,
+            _now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn session_snapshot(
+            &self,
+            target: &str,
+            _now_ms: i64,
+        ) -> Result<DaemonSessionSnapshot, DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+            self.interrupted_targets
+                .lock()
+                .unwrap()
+                .push(target.to_owned());
+            Ok(("sess-spy".to_owned(), true))
+        }
+
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/spy.jsonl"),
+            })
+        }
+
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn notifying_inbox_sink_guards_interrupt_behind_auth_and_dedupe_and_trims_target() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        pairing
+            .bind_owner(
+                "feishu",
+                "ou_owner",
+                &ThreadKey::new("feishu", "oc_dm"),
+                true,
+                1_000,
+            )
+            .expect("bind owner");
+
+        let host = Arc::new(InterruptSpyHost::default());
+        let sink = NotifyingInboxSink {
+            inbox: DurableInbox::new(store.clone(), pairing.clone()),
+            outbox: DurableOutbox::new(store, pairing),
+            host: host.clone(),
+            wake_notify: Arc::new(Notify::new()),
+        };
+
+        // 1. Non-owner ControlAction::Interrupt MUST be dropped and NEVER invoke `host.interrupt_session`.
+        let non_owner_interrupt = InboundEnvelope::new(
+            ThreadKey::thread("feishu", "oc_grp", "om_root_1"),
+            ChannelPrincipal::new("ou_mallory").with_verified_owner(true),
+            InboundKind::Control {
+                action: ControlAction::Interrupt,
+            },
+        )
+        .with_dedupe_key("ev-non-owner-stop");
+        let receipt = sink
+            .admit(non_owner_interrupt)
+            .await
+            .expect("admit non-owner");
+        assert!(receipt.ignored, "non-owner interrupt must be ignored");
+        assert!(
+            host.interrupted_targets.lock().unwrap().is_empty(),
+            "non-owner interrupt must NEVER call host.interrupt_session"
+        );
+
+        // 2. Owner-authorized queued ControlAction::Interrupt with surrounding whitespace trims
+        //    channel_id, conversation_id, and thread_id before calling `host.interrupt_session`.
+        let owner_interrupt = InboundEnvelope::new(
+            ThreadKey::thread("  feishu  ", "  oc_grp  ", "  om_root_1  "),
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::Interrupt,
+            },
+        )
+        .with_dedupe_key("ev-owner-stop-1");
+        let receipt = sink
+            .admit(owner_interrupt.clone())
+            .await
+            .expect("admit owner");
+        assert!(!receipt.ignored && !receipt.deduplicated);
+        assert_eq!(
+            *host.interrupted_targets.lock().unwrap(),
+            vec!["feishu:oc_grp:om_root_1".to_owned()]
+        );
+
+        // 3. Deduplicated retry of the same owner interrupt MUST NOT invoke `host.interrupt_session` again.
+        let dup_receipt = sink.admit(owner_interrupt).await.expect("admit duplicate");
+        assert!(dup_receipt.deduplicated);
+        assert_eq!(
+            host.interrupted_targets.lock().unwrap().len(),
+            1,
+            "deduplicated interrupt must NEVER invoke host.interrupt_session again"
+        );
+
+        // 4. Owner-authorized interrupt with whitespace-only thread_id omits empty thread suffix.
+        let dm_interrupt = InboundEnvelope::new(
+            ThreadKey {
+                channel_id: " feishu ".to_owned(),
+                conversation_id: " oc_dm ".to_owned(),
+                thread_id: Some("   ".to_owned()),
+            },
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::Interrupt,
+            },
+        )
+        .with_dedupe_key("ev-owner-stop-2");
+        let dm_receipt = sink.admit(dm_interrupt).await.expect("admit dm interrupt");
+        assert!(!dm_receipt.ignored && !dm_receipt.deduplicated);
+        assert_eq!(
+            *host.interrupted_targets.lock().unwrap(),
+            vec![
+                "feishu:oc_grp:om_root_1".to_owned(),
+                "feishu:oc_dm".to_owned()
+            ]
+        );
     }
 }
