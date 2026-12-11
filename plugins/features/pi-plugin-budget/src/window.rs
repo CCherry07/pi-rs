@@ -25,6 +25,7 @@ pub enum ResolvedCycle {
     },
     Active(ActiveCycle),
     Expired {
+        starts_at_ms: i64,
         ended_label: String,
     },
 }
@@ -116,6 +117,7 @@ fn resolve_date_only_cycle(
     if !auto_renew {
         if now_ms >= initial_end_excl_ms {
             return Ok(ResolvedCycle::Expired {
+                starts_at_ms: initial_start_ms,
                 ended_label: format_date(end_date),
             });
         }
@@ -256,6 +258,7 @@ fn resolve_timestamp_cycle(
     if !auto_renew {
         if now_ms >= end_excl_ms {
             return Ok(ResolvedCycle::Expired {
+                starts_at_ms: start_ms,
                 ended_label: raw_end.trim().to_string(),
             });
         }
@@ -530,6 +533,7 @@ mod tests {
         assert_eq!(
             resolve_rule_cycle(&rule, tz, ts("2027-01-01T00:00:00+08:00")).unwrap(),
             ResolvedCycle::Expired {
+                starts_at_ms: ts("2026-12-01T00:00:00+08:00"),
                 ended_label: "2026-12-31".into(),
             }
         );

@@ -226,6 +226,11 @@ pub(crate) async fn during_startup<T>(
                 let Some(request) = request else {
                     break Err("extension UI closed during startup".into());
                 };
+                if terminal.is_none() && matches!(request, SurfaceRequest::Status { .. }) {
+                    let current = snapshot(receiver);
+                    let _ = surface.handle_request(request, &current);
+                    continue;
+                }
                 if terminal.is_none() {
                     terminal = Some(TerminalSession::new(fullscreen).map_err(|error| error.to_string())?);
                 }
@@ -275,4 +280,39 @@ pub(crate) async fn during_startup<T>(
         terminal.finish().map_err(|error| error.to_string())?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use pi_plugin::UiNotification;
+    use pi_session::PluginUiBridge as _;
+
+    use super::super::bridge::PluginUiService;
+    use super::during_startup;
+
+    #[tokio::test]
+    async fn passive_status_during_startup_updates_surface_without_opening_terminal() {
+        let (service, mut receiver) = PluginUiService::channel();
+        let outcome = during_startup(
+            async move {
+                service.notification(UiNotification::Status {
+                    key: "quota".into(),
+                    text: Some("ok".into()),
+                })?;
+                // Yield once so `during_startup`'s `select!` polls `receiver.recv_live()` before completion.
+                tokio::task::yield_now().await;
+                Ok::<_, String>("started")
+            },
+            &mut receiver,
+            true,
+        )
+        .await;
+
+        assert_eq!(outcome.as_deref(), Ok("started"));
+        let startup_ui = receiver.startup.expect("startup surface preserved");
+        assert_eq!(
+            startup_ui.surface.extension_statuses(),
+            vec![("quota".to_string(), "ok".to_string())]
+        );
+    }
 }

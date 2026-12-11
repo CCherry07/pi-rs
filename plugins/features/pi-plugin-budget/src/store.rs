@@ -270,7 +270,9 @@ impl BudgetStore for InMemoryBudgetStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (scope_key.to_string(), cycle_start_ms, kind);
-        if guard.latches.contains_key(&key) {
+        if let Some((_, prev_limit)) = guard.latches.get(&key)
+            && *prev_limit >= limit_usd
+        {
             return Ok(false);
         }
         guard.latches.insert(key, (now_ms, limit_usd));
@@ -574,9 +576,22 @@ impl BudgetStore for SqliteBudgetStore {
                 rusqlite::params![scope_key, cycle_start_ms, kind.as_str(), now_ms, limit_usd],
             )
             .map_err(|err| format!("failed to insert alert latch: {err}"))?;
+        let fired = if inserted == 1 {
+            true
+        } else {
+            let updated = tx
+                .execute(
+                    "UPDATE alert_latches
+                     SET fired_at_ms = ?4, limit_usd = ?5
+                     WHERE scope_key = ?1 AND cycle_start_ms = ?2 AND alert_kind = ?3 AND limit_usd < ?5",
+                    rusqlite::params![scope_key, cycle_start_ms, kind.as_str(), now_ms, limit_usd],
+                )
+                .map_err(|err| format!("failed to update raised alert latch: {err}"))?;
+            updated == 1
+        };
         tx.commit()
             .map_err(|err| format!("failed to commit alert latch: {err}"))?;
-        Ok(inserted == 1)
+        Ok(fired)
     }
 
     fn clear_alert_latches_below(

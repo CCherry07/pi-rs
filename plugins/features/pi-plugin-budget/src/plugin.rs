@@ -93,10 +93,18 @@ impl Plugin for BudgetPlugin {
     async fn session_start(
         &self,
         context: &SessionPluginContext,
-        _event: &SessionStartEvent,
+        event: &SessionStartEvent,
     ) -> std::result::Result<(), PluginError> {
-        let active_provider = active_provider_from_models(&context.models);
-        self.push_tui_status(&context.ui, active_provider.as_deref());
+        if matches!(context.ui.mode(), Ok(pi_plugin::PresentationMode::Tui)) {
+            let active_provider = active_provider_from_models(&context.models);
+            let text = self.service.footer_status_text(active_provider.as_deref());
+            if text.is_some() || event.reason == pi_plugin::SessionStartReason::Reload {
+                let _ = context.ui.notification(pi_plugin::UiNotification::Status {
+                    key: "budget".into(),
+                    text,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -174,15 +182,15 @@ impl Plugin for BudgetPlugin {
         context: AgentPluginContext,
         event: TurnEndEvent,
     ) -> std::result::Result<BoundaryResult, PluginError> {
+        // `agent_loop` ORs boundary `continue_run` with `!batch.terminate`, so `ToolUse` turns
+        // always enter Turn 2 `turn_start` (which owns the single pre-flight abort + error notice
+        // and records `StopReason::Aborted` for non-zero `-p` exit status). Here we simply decline
+        // boundary continuation without emitting a duplicate error notification.
         let wants_continue = event.boundary.as_ref().is_some_and(|b| b.continue_run)
             || event.message.stop_reason == pi_core::StopReason::ToolUse;
         if wants_continue {
             let req = check_request_from_models(&context.models);
-            if let Err(rejection) = self.service.check_pre_flight(&req) {
-                let _ = context
-                    .ui
-                    .notify(pi_plugin::NoticeLevel::Error, rejection.reason);
-                self.push_tui_status(&context.ui, Some(&req.provider_id));
+            if self.service.check_pre_flight(&req).is_err() {
                 return Ok(BoundaryResult {
                     entries: None,
                     continue_run: Some(false),
@@ -585,10 +593,11 @@ mod tests {
         let service = make_service(30.0, 30.00);
         let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("unreachable".into())]);
         let provider_probe = scripted.provider();
-        let access = Arc::new(PiPluginContext::new(
-            PresentationMode::Print,
-            PluginContextBinding::new(),
-        ));
+        let bridge = Arc::new(RecordingBridge::default());
+        let access = Arc::new(
+            PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
+                .with_ui_bridge(bridge.clone()),
+        );
         let runtime = PiRuntime::builder()
             .plugin(BudgetPlugin::new(service.clone()))
             .provider(scripted)
@@ -671,10 +680,11 @@ mod tests {
             ScriptedTurn::Text("Turn 2 must not run".into()),
         ]);
         let provider_probe = scripted.provider();
-        let access = Arc::new(PiPluginContext::new(
-            PresentationMode::Print,
-            PluginContextBinding::new(),
-        ));
+        let bridge = Arc::new(RecordingBridge::default());
+        let access = Arc::new(
+            PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
+                .with_ui_bridge(bridge.clone()),
+        );
         let runtime = PiRuntime::builder()
             .plugin(TestToolsPlugin::default())
             .plugin(BudgetPlugin::new(service.clone()))
@@ -708,6 +718,19 @@ mod tests {
             .iter()
             .any(|m| matches!(m, Message::ToolResult(_)));
         assert!(has_tool_call && has_tool_result);
+        let error_notices: Vec<_> = bridge
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(lvl, msg)| *lvl == NoticeLevel::Error && msg.contains("Budget limit reached"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            error_notices.len(),
+            1,
+            "expected a single error notice across turn_end/turn_start, got: {error_notices:?}"
+        );
     }
 
     #[tokio::test]

@@ -438,7 +438,12 @@ impl BudgetConfigStore for FileBudgetConfigStore {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.refresh_locked(&mut guard);
+        if let ConfigLoadState::FailedStartup(err) = self.refresh_locked(&mut guard) {
+            return Err(format!(
+                "cannot modify budget while {} has startup errors ({err}); fix or remove the file first",
+                self.path.display()
+            ));
+        }
         let mut next = guard.last_valid.clone().unwrap_or_default();
         mutate(&mut next)?;
         next.validate()?;
@@ -657,5 +662,30 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn failed_startup_refuses_update_without_clobbering_malformed_budget_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+        let malformed =
+            r#"{"enabled":true,"global":{"start":"2026-12-01","end":"2026-12-31","limitUsd":200.0"#;
+        std::fs::write(&path, malformed).unwrap();
+
+        let store = FileBudgetConfigStore::new(&path);
+        assert!(matches!(store.load(), ConfigLoadState::FailedStartup(_)));
+
+        // Neither `/budget off` nor `/budget on` style updates may overwrite the user's broken file or disarm fail-closed mode.
+        assert!(
+            store
+                .update(&mut |cfg| {
+                    cfg.enabled = false;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        assert!(matches!(store.load(), ConfigLoadState::FailedStartup(_)));
     }
 }

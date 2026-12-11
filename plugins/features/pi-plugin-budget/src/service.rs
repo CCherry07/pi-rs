@@ -296,14 +296,17 @@ impl BudgetService {
                     });
                 }
                 Ok(ResolvedCycle::Scheduled { .. }) => continue,
-                Ok(ResolvedCycle::Expired { ended_label }) => {
+                Ok(ResolvedCycle::Expired {
+                    starts_at_ms,
+                    ended_label,
+                }) => {
                     let msg = format!(
                         "Budget limit reached ({scope_label}): budget cycle ended on {ended_label} (autoRenew is false). Update dates via /budget set or disable via /budget off."
                     );
                     self.emit_persistent_alert(
                         store.as_ref(),
                         &scope_key,
-                        0,
+                        starts_at_ms,
                         AlertKind::Expired,
                         now_ms,
                         rule.limit_usd,
@@ -798,7 +801,7 @@ impl BudgetService {
             ResolvedCycle::Scheduled { start_label, .. } => {
                 Some(format!("budget starts {start_label}"))
             }
-            ResolvedCycle::Expired { ended_label } => {
+            ResolvedCycle::Expired { ended_label, .. } => {
                 Some(format!("[BLOCKED] budget ended {ended_label}"))
             }
             ResolvedCycle::Active(cycle) => {
@@ -1028,7 +1031,7 @@ impl BudgetService {
                     rule.limit_usd
                 ));
             }
-            ResolvedCycle::Expired { ended_label } => {
+            ResolvedCycle::Expired { ended_label, .. } => {
                 lines.push(format!(
                     "- {heading}: EXPIRED (ended {ended_label}, autoRenew=false) [BLOCKED]"
                 ));
@@ -1278,6 +1281,139 @@ mod tests {
                     model_cost: Some(ModelCost::default()),
                 })
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn external_config_limit_increase_rearms_alert_latch_and_second_expired_cycle_alerts() {
+        let now = ts("2026-12-20T10:00:00+08:00");
+        let clock = Arc::new(ManualClock::new(now));
+        let initial_cfg = BudgetConfig::from_json_str(
+            r#"{
+                "enabled": true,
+                "timezone": "Asia/Shanghai",
+                "global": {
+                    "start": "2026-12-01",
+                    "end": "2026-12-31",
+                    "limitUsd": 200.0,
+                    "window": { "length": "7d", "limitUsd": 30.0 }
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg_store = Arc::new(InMemoryBudgetConfigStore::new(Some(initial_cfg)));
+        let alerts: Arc<Mutex<Vec<BudgetAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let alerts_sink = Arc::clone(&alerts);
+        let service = BudgetService::new(
+            cfg_store.clone(),
+            Ok(Arc::new(InMemoryBudgetStore::new())),
+            clock.clone(),
+            Arc::new(StaticSubscriptionClassifier),
+        )
+        .with_alert_sink(Arc::new(move |a| alerts_sink.lock().unwrap().push(a)));
+
+        // 1. Spend $31 -> fires 1st BlockedWindow alert at $30 limit.
+        let _ = service.record_usage_and_evaluate(
+            "s1",
+            Some("r1"),
+            "daemon",
+            "openai",
+            "gpt-5",
+            &usage_with_cost(1_000, 31.0, Some(true)),
+        );
+        assert_eq!(
+            alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.kind == AlertKind::BlockedWindow)
+                .count(),
+            1
+        );
+
+        // 2. Simulate external `budget.json` edit raising window limit from $30 to $90 WITHOUT calling `notify_limit_updated()`.
+        cfg_store
+            .update(&mut |c| {
+                c.global
+                    .as_mut()
+                    .unwrap()
+                    .window
+                    .as_mut()
+                    .unwrap()
+                    .limit_usd = 90.0;
+                Ok(())
+            })
+            .unwrap();
+
+        // 3. Spend another $60 ($91 total >= $90) -> must fire a 2nd BlockedWindow alert for the raised $90 cap!
+        let _ = service.record_usage_and_evaluate(
+            "s1",
+            Some("r2"),
+            "daemon",
+            "openai",
+            "gpt-5",
+            &usage_with_cost(1_000, 60.0, Some(true)),
+        );
+        assert_eq!(
+            alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.kind == AlertKind::BlockedWindow)
+                .count(),
+            2
+        );
+
+        // 4. Two distinct non-renewing expired cycles must each emit an Expired alert.
+        cfg_store
+            .update(&mut |c| {
+                c.global = Some(BudgetRule {
+                    start: "2026-11-01".into(),
+                    end: "2026-11-30".into(),
+                    auto_renew: false,
+                    limit_usd: 100.0,
+                    window: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let req = BudgetCheckRequest {
+            provider_id: "openai".into(),
+            model_id: "gpt-5".into(),
+            model_cost: None,
+        };
+        assert!(service.check_pre_flight(&req).is_err());
+        assert_eq!(
+            alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.kind == AlertKind::Expired)
+                .count(),
+            1
+        );
+
+        cfg_store
+            .update(&mut |c| {
+                c.global = Some(BudgetRule {
+                    start: "2026-12-01".into(),
+                    end: "2026-12-15".into(),
+                    auto_renew: false,
+                    limit_usd: 100.0,
+                    window: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert!(service.check_pre_flight(&req).is_err());
+        assert_eq!(
+            alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.kind == AlertKind::Expired)
+                .count(),
+            2
         );
     }
 }
