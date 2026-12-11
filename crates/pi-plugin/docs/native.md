@@ -282,8 +282,10 @@ updated SDK: ABI 45 uses `PluginCreateV45`, `PluginCreateTuiV45`, `ProviderPlugi
 `pi_provider_plugin_create_v45`, `pi_channel_plugin_create_v45`) and keeps
 `NativePluginDescriptorV1` layout-invariant across `--features native`, `--features native,ratatui`,
 and `--features native,channel`.
-See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example and
-`crates/pi-plugin/examples/native-channel.rs` for a complete Channel `cdylib` example.
+See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example,
+`crates/pi-plugin/examples/native-channel.rs` for a minimal Channel `cdylib` example, and
+`plugins/channels/pi-plugin-feishu/examples/feishu_cdylib.rs` for a production configured
+`#[pi_plugin::channel(factory, id = "pi-plugin-feishu")]` `cdylib` example.
 
 `PrepareContext` exposes the immutable domain-neutral `Environment` through `env()`. Native and
 statically linked plugins receive the same host environment (JSON metadata works across `cdylib`
@@ -392,11 +394,15 @@ impl ChannelPlugin for MyChannel {
 
 - **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
   `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`45`), `kind = NativePluginKind::Channel as u32` (`3`),
-  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`1`), alongside `pi_channel_plugin_create_v45`
-  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. `NativePluginLoader` verifies both
-  the exact-build `build_fingerprint` and `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before
-  resolving `pi_channel_plugin_create_v45` (returning `NativePluginError::ChannelAbiMismatch` on
-  mismatch).
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`2`), alongside `pi_channel_plugin_create_v45`
+  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `2` adds the
+  channel-neutral `OutboundAttachment` / `OutboundAttachmentKind` types and
+  `OutboundDelivery::attachments` (leaving `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for
+  non-channel plugins). `NativePluginLoader` verifies both the exact-build `build_fingerprint` and
+  `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v45`
+  (returning `NativePluginError::ChannelAbiMismatch` on mismatch).
+  See `plugins/channels/pi-plugin-feishu/examples/feishu_cdylib.rs` for a configured
+  `#[pi_plugin::channel(factory, id = "pi-plugin-feishu")]` wrapper pattern (`feishu-cdylib` example).
 - **Daemon singleton lifecycle & reload (`ChannelPluginDriver`):** Unlike per-session `Plugin`
   instances, a `ChannelPlugin` spans `0..N` sleeping/waking daemon sessions. `LoadedNativePlugins`
   exposes `channel_factories()` exclusively to daemon hosts while `apply_runtime` skips `Channel`
@@ -422,13 +428,16 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 1**).
-ABI 45 adds daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
-`CHANNEL_PLUGIN_ABI_VERSION = 1`, layout-invariant `NativePluginDescriptorV1::channel_abi_version`,
-`ChannelPluginCreateV45` / `pi_channel_plugin_create_v45`, and `#[pi_plugin::channel]` /
-`#[pi_plugin::channel_plugin]`), and uses `PluginCreateV45` (`pi_plugin_create_v45`),
-`PluginCreateTuiV45` (`pi_plugin_create_tui_v45`), `ProviderPluginCreateV45`
-(`pi_provider_plugin_create_v45`), and `ChannelPluginCreateV45` (`pi_channel_plugin_create_v45`).
+The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 2**).
+Channel ABI 2 extends `OutboundDelivery` with channel-neutral `attachments: Vec<OutboundAttachment>`
+(`OutboundAttachmentKind::{Image, File}`) while keeping `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged
+for non-channel plugins. ABI 45 introduced daemon-level `ChannelPlugin` support
+(`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION`, layout-invariant
+`NativePluginDescriptorV1::channel_abi_version`, `ChannelPluginCreateV45` /
+`pi_channel_plugin_create_v45`, and `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`), and
+uses `PluginCreateV45` (`pi_plugin_create_v45`), `PluginCreateTuiV45` (`pi_plugin_create_tui_v45`),
+`ProviderPluginCreateV45` (`pi_provider_plugin_create_v45`), and `ChannelPluginCreateV45`
+(`pi_channel_plugin_create_v45`).
 Previously, ABI 44 exposed
 `SessionContext::context_budget()` and `SessionContext::pending_messages()` on the domain-neutral
 session capability surface. `TuiHost::transform_attachments` and

@@ -36,3 +36,8 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
+pi-coding.workspace = true
+pi-core.workspace = true
+pi-daemon.workspace = true
+pi-media.workspace = true
+tempfile = "3.21.0"

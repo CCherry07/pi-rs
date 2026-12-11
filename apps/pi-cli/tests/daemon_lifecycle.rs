@@ -1002,3 +1002,577 @@ async fn cli_reject_silent_dismisses_pending_approval_without_waking_llm() {
     assert!(stop_out.status.success());
     cleanup.pid = None;
 }
+
+#[derive(Default)]
+struct CliMockFeishuState {
+    ws_endpoint_app_ids: Mutex<Vec<String>>,
+    ws_connections_opened: std::sync::atomic::AtomicUsize,
+    ws_connections_closed: std::sync::atomic::AtomicUsize,
+    ws_url: Mutex<String>,
+}
+
+struct CliMockFeishuServer {
+    base_url: String,
+    state: Arc<CliMockFeishuState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CliMockFeishuServer {
+    async fn start() -> Self {
+        use axum::extract::State;
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
+        use axum::routing::{get, post};
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(CliMockFeishuState::default());
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "msg": "ok",
+                        "tenant_access_token": "t-cli-mock-tok",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "msg": "ok",
+                        "bot": { "open_id": "ou_cli_mock_bot" }
+                    }))
+                }),
+            )
+            .route(
+                "/callback/ws/endpoint",
+                post(
+                    |State(state): State<Arc<CliMockFeishuState>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        if let Some(app_id) = body.get("AppID").and_then(Value::as_str) {
+                            state
+                                .ws_endpoint_app_ids
+                                .lock()
+                                .unwrap()
+                                .push(app_id.to_owned());
+                        }
+                        let ws_url = state.ws_url.lock().unwrap().clone();
+                        axum::Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": ws_url,
+                                "ClientConfig": {
+                                    "ReconnectCount": -1,
+                                    "ReconnectInterval": 1,
+                                    "ReconnectNonce": 0,
+                                    "PingInterval": 60
+                                }
+                            }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/ws",
+                get(
+                    |State(state): State<Arc<CliMockFeishuState>>,
+                     ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(move |mut socket: WebSocket| async move {
+                            state.ws_connections_opened.fetch_add(1, Ordering::SeqCst);
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if matches!(msg, AxumWsMessage::Close(_)) {
+                                    break;
+                                }
+                            }
+                            state.ws_connections_closed.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *state.ws_url.lock().unwrap() = format!("ws://{addr}/ws?service_id=101");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            task,
+        }
+    }
+}
+
+impl Drop for CliMockFeishuServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn run_pi_cli_clean_feishu_env(cwd: &Path, agent_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pi"))
+        .env_remove("FEISHU_APP_ID")
+        .env_remove("FEISHU_APP_SECRET")
+        .env_remove("FEISHU_DOMAIN")
+        .env_remove("FEISHU_CARD_MODE")
+        .arg("--cwd")
+        .arg(cwd)
+        .arg("--agent-dir")
+        .arg(agent_dir)
+        .args(args)
+        .output()
+        .expect("run pi binary")
+}
+
+fn run_pi_cli_clean_feishu_env_with_timeout(
+    cwd: &Path,
+    agent_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .env_remove("FEISHU_APP_ID")
+        .env_remove("FEISHU_APP_SECRET")
+        .env_remove("FEISHU_DOMAIN")
+        .env_remove("FEISHU_CARD_MODE")
+        .arg("--cwd")
+        .arg(cwd)
+        .arg("--agent-dir")
+        .arg(agent_dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pi binary");
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().expect("poll child").is_some() {
+            return Ok(child.wait_with_output().expect("collect output"));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "command `pi {}` did not exit within {timeout:?} (expected fast exit 64)",
+                args.join(" ")
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[tokio::test]
+async fn daemon_rejects_world_readable_channels_json_and_reloads_valid_feishu_config_atomically() {
+    use std::sync::atomic::Ordering;
+
+    const SENTINEL_SECRET: &str = "cli_secret_do_not_leak_998877";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let mock_feishu = CliMockFeishuServer::start().await;
+    let channels_path = agent_dir.join("channels.json");
+
+    let valid_gen1 = json!({
+        "feishu": {
+            "enabled": true,
+            "domain": mock_feishu.base_url,
+            "appId": "cli_feishu_gen1",
+            "appSecret": SENTINEL_SECRET,
+            "cardMode": "auto"
+        }
+    });
+
+    // 1. World-readable 0644 `channels.json` must fail fast with exit code 64 (EXIT_INVALID_INPUT),
+    //    surface a `chmod 600` remediation hint, and NEVER leak `appSecret`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&valid_gen1).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let fg_out = run_pi_cli_clean_feishu_env_with_timeout(
+            &repo_dir,
+            &agent_dir,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "run",
+                "--no-supervisor",
+            ],
+            Duration::from_secs(4),
+        )
+        .expect("0644 channels.json must fail fast instead of starting daemon");
+        assert_eq!(
+            fg_out.status.code(),
+            Some(64),
+            "0644 channels.json must exit 64 (EXIT_INVALID_INPUT), got {:?}\nstdout: {}\nstderr: {}",
+            fg_out.status.code(),
+            String::from_utf8_lossy(&fg_out.stdout),
+            String::from_utf8_lossy(&fg_out.stderr),
+        );
+        let fg_stderr = String::from_utf8_lossy(&fg_out.stderr);
+        assert!(
+            fg_stderr.contains("chmod 600") || fg_stderr.contains("0600"),
+            "stderr should guide operator to chmod 600: {fg_stderr}"
+        );
+        assert!(
+            !fg_stderr.contains(SENTINEL_SECRET)
+                && !String::from_utf8_lossy(&fg_out.stdout).contains(SENTINEL_SECRET),
+            "appSecret must NEVER leak in CLI output: {fg_stderr}"
+        );
+
+        let start_bad_out = run_pi_cli_clean_feishu_env(
+            &repo_dir,
+            &agent_dir,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "start",
+            ],
+        );
+        assert_eq!(
+            start_bad_out.status.code(),
+            Some(64),
+            "pi daemon start on 0644 channels.json must exit 64, got {:?}\nstderr: {}",
+            start_bad_out.status.code(),
+            String::from_utf8_lossy(&start_bad_out.stderr),
+        );
+        let start_bad_stderr = String::from_utf8_lossy(&start_bad_out.stderr);
+        assert!(
+            start_bad_stderr.contains("chmod 600"),
+            "pi daemon start stderr should mention chmod 600: {start_bad_stderr}"
+        );
+        assert!(
+            !start_bad_stderr.contains(SENTINEL_SECRET),
+            "appSecret must NEVER leak in daemon start stderr: {start_bad_stderr}"
+        );
+        let daemon_log =
+            fs::read_to_string(agent_dir.join("daemon").join("daemon.log")).unwrap_or_default();
+        assert!(
+            !daemon_log.contains(SENTINEL_SECRET),
+            "appSecret must NEVER leak in daemon.log: {daemon_log}"
+        );
+
+        // Symlinked `channels.json` must also fail closed with exit 64.
+        let real_target = root.join("real-channels.json");
+        fs::write(
+            &real_target,
+            serde_json::to_string_pretty(&valid_gen1).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&channels_path).unwrap();
+        symlink(&real_target, &channels_path).unwrap();
+
+        let symlink_out = run_pi_cli_clean_feishu_env_with_timeout(
+            &repo_dir,
+            &agent_dir,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "run",
+                "--no-supervisor",
+            ],
+            Duration::from_secs(4),
+        )
+        .expect("symlinked channels.json must fail fast instead of starting daemon");
+        assert_eq!(
+            symlink_out.status.code(),
+            Some(64),
+            "symlinked channels.json must exit 64, got {:?}\nstderr: {}",
+            symlink_out.status.code(),
+            String::from_utf8_lossy(&symlink_out.stderr),
+        );
+        let symlink_stderr = String::from_utf8_lossy(&symlink_out.stderr);
+        assert!(
+            symlink_stderr.contains("symbolic link") || symlink_stderr.contains("symlink"),
+            "symlink rejection should explain symbolic link error: {symlink_stderr}"
+        );
+        assert!(!symlink_stderr.contains(SENTINEL_SECRET));
+        fs::remove_file(&channels_path).unwrap();
+    }
+
+    // 2. Write valid `0600` `channels.json` -> `pi daemon start` starts both `feishu` and `local-webhook`.
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&valid_gen1).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: repo_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli_clean_feishu_env(
+        &repo_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--webhook-addr",
+            "127.0.0.1:0",
+            "--webhook-secret",
+            "reload-webhook-secret",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start with 0600 channels.json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    let initial_webhook_addr = start_json["webhookListenAddr"]
+        .as_str()
+        .expect("webhookListenAddr present")
+        .to_owned();
+    assert_eq!(start_json["channelGeneration"].as_u64(), Some(1));
+    let active_channels: Vec<&str> = start_json["activeChannels"]
+        .as_array()
+        .expect("activeChannels array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        active_channels.contains(&"feishu") && active_channels.contains(&"local-webhook"),
+        "expected both feishu and local-webhook active, got {active_channels:?}"
+    );
+
+    // Wait until gen 1 Feishu WS connects to the mock server with `cli_feishu_gen1`.
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if mock_feishu
+            .state
+            .ws_connections_opened
+            .load(Ordering::SeqCst)
+            >= 1
+            && mock_feishu
+                .state
+                .ws_endpoint_app_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == "cli_feishu_gen1")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < connect_deadline,
+            "timed out waiting for gen 1 Feishu WS connection"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3a. Failed reload due to `0644` permissions -> rejected atomically; prior gen 1 & live webhook preserved!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let bad_perm_reload =
+            run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "reload"]);
+        assert!(
+            !bad_perm_reload.status.success(),
+            "reload on 0644 channels.json must fail"
+        );
+        let err_text = String::from_utf8_lossy(&bad_perm_reload.stderr);
+        assert!(
+            err_text.contains("chmod 600"),
+            "reload failure must explain chmod 600: {err_text}"
+        );
+        assert!(!err_text.contains(SENTINEL_SECRET));
+
+        let status_after_perm =
+            run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
+        assert!(status_after_perm.status.success());
+        let st: Value = serde_json::from_slice(&status_after_perm.stdout).unwrap();
+        assert_eq!(st["channelGeneration"].as_u64(), Some(1));
+        assert_eq!(
+            st["webhookListenAddr"].as_str(),
+            Some(initial_webhook_addr.as_str()),
+            "failed reload must never clobber the active webhook listener handle"
+        );
+    }
+
+    // 3b. Failed reload due to invalid JSON -> rejected without leaking secret; gen 1 stays intact.
+    fs::write(
+        &channels_path,
+        format!(r#"{{ "feishu": {{ "appSecret": "{SENTINEL_SECRET}", broken_json"#),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_json_reload = run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "reload"]);
+    assert!(!bad_json_reload.status.success());
+    let bad_json_stderr = String::from_utf8_lossy(&bad_json_reload.stderr);
+    assert!(
+        !bad_json_stderr.contains(SENTINEL_SECRET),
+        "malformed channels.json error must NEVER leak appSecret: {bad_json_stderr}"
+    );
+    let status_after_json =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
+    let st_json: Value = serde_json::from_slice(&status_after_json.stdout).unwrap();
+    assert_eq!(st_json["channelGeneration"].as_u64(), Some(1));
+    assert_eq!(
+        st_json["webhookListenAddr"].as_str(),
+        Some(initial_webhook_addr.as_str())
+    );
+
+    // 3c. Failed reload due to invalid domain -> rejected without leaking secret; gen 1 stays intact.
+    let invalid_domain = json!({
+        "feishu": {
+            "enabled": true,
+            "domain": "ftp://invalid-feishu.example",
+            "appId": "cli_feishu_bad",
+            "appSecret": SENTINEL_SECRET
+        }
+    });
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&invalid_domain).unwrap(),
+    )
+    .unwrap();
+    let bad_domain_reload =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "reload"]);
+    assert!(!bad_domain_reload.status.success());
+    assert!(
+        !String::from_utf8_lossy(&bad_domain_reload.stderr).contains(SENTINEL_SECRET),
+        "invalid domain error must not leak appSecret"
+    );
+    let status_after_domain =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
+    let st_domain: Value = serde_json::from_slice(&status_after_domain.stdout).unwrap();
+    assert_eq!(st_domain["channelGeneration"].as_u64(), Some(1));
+    assert_eq!(
+        st_domain["webhookListenAddr"].as_str(),
+        Some(initial_webhook_addr.as_str())
+    );
+
+    // 4. Write valid updated `0600` `channels.json` -> `pi daemon reload` swaps cleanly to gen 2!
+    let valid_gen2 = json!({
+        "feishu": {
+            "enabled": true,
+            "domain": mock_feishu.base_url,
+            "appId": "cli_feishu_gen2",
+            "appSecret": SENTINEL_SECRET,
+            "cardMode": "patch"
+        }
+    });
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&valid_gen2).unwrap(),
+    )
+    .unwrap();
+
+    let good_reload =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "reload", "--json"]);
+    assert!(
+        good_reload.status.success(),
+        "valid reload failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&good_reload.stdout),
+        String::from_utf8_lossy(&good_reload.stderr),
+    );
+    let reload_json: Value = serde_json::from_slice(&good_reload.stdout).unwrap();
+    assert_eq!(reload_json["channelGeneration"].as_u64(), Some(2));
+    let gen2_channels: Vec<&str> = reload_json["activeChannels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(gen2_channels.contains(&"feishu") && gen2_channels.contains(&"local-webhook"));
+
+    // Wait for gen 1 WS to drain/close and gen 2 WS (`cli_feishu_gen2`) to connect.
+    let reload_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if mock_feishu
+            .state
+            .ws_connections_closed
+            .load(Ordering::SeqCst)
+            >= 1
+            && mock_feishu
+                .state
+                .ws_connections_opened
+                .load(Ordering::SeqCst)
+                >= 2
+            && mock_feishu
+                .state
+                .ws_endpoint_app_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == "cli_feishu_gen2")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reload_deadline,
+            "timed out waiting for gen 2 Feishu WS swap (opened={}, closed={}, app_ids={:?})",
+            mock_feishu
+                .state
+                .ws_connections_opened
+                .load(Ordering::SeqCst),
+            mock_feishu
+                .state
+                .ws_connections_closed
+                .load(Ordering::SeqCst),
+            mock_feishu.state.ws_endpoint_app_ids.lock().unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let final_status =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "status", "--json"]);
+    assert!(final_status.status.success());
+    let final_st: Value = serde_json::from_slice(&final_status.stdout).unwrap();
+    assert_eq!(final_st["channelGeneration"].as_u64(), Some(2));
+    assert!(
+        final_st["webhookListenAddr"].as_str().is_some(),
+        "live webhookListenAddr should remain available on gen 2: {final_st}"
+    );
+
+    let stop_out = run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+}

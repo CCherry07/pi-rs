@@ -835,6 +835,7 @@ project and its ancestors using Pi-compatible precedence.
 ```text
 ~/.pi/agent/
 ├── auth.json
+├── channels.json
 ├── memory.json
 ├── models.json
 ├── settings.json
@@ -1067,6 +1068,86 @@ instead of the global agent directory. See
 [`crates/pi-plugin/docs/native.md`](../../crates/pi-plugin/docs/native.md) for the native author API and
 [`crates/pi-plugin-manager/README.md`](../../crates/pi-plugin-manager/README.md) for package and
 registry formats.
+
+## Always-On daemon and Feishu channel
+
+`pi daemon` runs a single-owner background coding agent with SQLite-backed durable Inbox/Outbox,
+0-token deferred tool approvals, isolated Git worktrees, `GuestOncall` read-only group sandboxing,
+and live terminal takeover (`pi attach`).
+
+### Configure Feishu / Lark (`channels.json` or environment variables)
+
+Create `<agent-dir>/channels.json` (default `~/.pi/agent/channels.json`) with strict `0600`
+permissions (world- or group-accessible files and symlinks are rejected with exit code `64`):
+
+```json
+{
+  "feishu": {
+    "enabled": true,
+    "domain": "feishu",
+    "appId": "cli_xxxxxxxxxxxx",
+    "appSecretEnv": "FEISHU_APP_SECRET",
+    "cardMode": "auto",
+    "followUpWithoutMention": false,
+    "throttleMs": 300
+  }
+}
+```
+
+```bash
+chmod 600 ~/.pi/agent/channels.json
+```
+
+- Set `"domain": "lark"` for international Lark (`https://open.larksuite.com`) or an `http(s)://`
+  custom base URL for internal proxies/testing.
+- Inline `"appSecret"` is accepted inside the `0600` file when `"appSecretEnv"` is omitted.
+- When `<agent-dir>/channels.json` (or its `"feishu"` section) is absent, `pi daemon` falls back
+  to `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, optional `FEISHU_DOMAIN` (`feishu` | `lark` | URL),
+  and optional `FEISHU_CARD_MODE` (`auto` | `cardkit` | `patch`).
+
+### Feishu Open Platform self-built app checklist
+
+1. Create an enterprise **Self-Built App** and enable the **Bot** capability.
+2. Under **Events & Callbacks**, select **Receive events through persistent connection (WebSocket)**
+   (no public IP, domain, or webhook URL required) and subscribe to:
+   - Event: `im.message.receive_v1`
+   - Callback: `card.action.trigger`
+3. Grant the 7 required permissions:
+   - `im:message`
+   - `im:message:send_as_bot`
+   - `im:message.p2p_msg:readonly`
+   - `im:message.group_at_msg:readonly`
+   - `im:message:readonly`
+   - `im:resource` (outbound image/file uploads)
+   - `cardkit:card:write` (CardKit v1 streaming typewriter cards; `cardMode: "auto"` falls back
+     automatically to `PATCH /im/v1/messages/:id` if not granted)
+4. Use one dedicated `App ID` per running `pi daemon` instance so Feishu WebSocket delivery does
+   not split events across machines.
+
+### Start, pair, reload, and manage approvals
+
+```bash
+# Start the background daemon and inspect active channels
+pi daemon start
+pi daemon status
+
+# Issue a 6-digit owner pairing code, then send the code to the bot in a Feishu DM
+pi daemon pair feishu
+
+# Optionally allowlist an Oncall group (non-owner @Bot messages run in read-only GuestOncall mode)
+pi daemon pair feishu --oncall-group oc_xxxxxxxxxxxx --workspace my-service
+
+# Atomically reload channels.json (invalid configs roll back leaving the prior WS connection alive)
+pi daemon reload
+
+# Inspect or take over a daemon session from the local terminal, or resolve approvals from CLI
+pi attach
+pi approve <approval-id>
+pi reject <approval-id> [--silent]
+
+# Cleanly stop the daemon
+pi daemon stop
+```
 
 ## Development
 

@@ -542,6 +542,7 @@ bindings/pi-napi                NAPI-RS boundary between Node callbacks and the 
 packages/pi                     Node launcher, jiti extension loader, and callback host
 crates/pi-test-support          deterministic scripted providers and tools for tests
 apps/pi-eval                    eval CLI and the first-party eval case catalog
+plugins/channels/pi-plugin-feishu         pure-Rust Feishu/Lark ChannelPlugin (WSS pbbp2, CardKit v1 + PATCH fallback, attachments)
 plugins/providers/pi-plugin-openai        OpenAI provider plus reusable Responses wire support
 plugins/providers/pi-plugin-anthropic     Anthropic Messages, Claude Code mode, provider, and catalog
 plugins/providers/pi-plugin-xai           xAI Responses provider and Grok catalog
@@ -5088,15 +5089,58 @@ tokens and zero idle session RAM between discrete wakes:
   locking `channel_thread_context` to the originating group thread, enforcing symlink-safe
   `WorkspacePathGuard` read confinement, and denying disallowed calls synchronously without creating
   `PendingApproval` spam for the Owner.
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45):** Touchpoint adapters (`LocalWebhookChannelPlugin`
-  serving Bearer-authenticated loopback `POST /v1/inbox/{source}`, plus external native `cdylib`
-  plugins such as Feishu/Slack/Telegram) implement `pi_plugin::channel::ChannelPlugin`
-  (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION = 1`, `pi_channel_plugin_create_v45`,
+- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 2):** Touchpoint adapters
+  (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/inbox/{source}`,
+  first-party `pi-plugin-feishu`, and external native `cdylib` plugins such as Slack/Telegram)
+  implement `pi_plugin::channel::ChannelPlugin` (`NativePluginKind::Channel = 3`,
+  `CHANNEL_PLUGIN_ABI_VERSION = 2` adding channel-neutral `OutboundAttachment` /
+  `OutboundAttachmentKind` on `OutboundDelivery`, `pi_channel_plugin_create_v45`,
   `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
   active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete
   replacement generation before draining retiring connections. Standalone `pi-cli` session runtimes
   skip `Channel` plugins completely at zero cost.
+- **First-party pure-Rust Feishu/Lark channel (`plugins/channels/pi-plugin-feishu`) & host bridges:**
+  - **Pure outbound WebSocket long-connection (`pbbp2`):** `FeishuChannelPlugin` negotiates WSS
+    endpoints via `POST /callback/ws/endpoint`, speaks a zero-`protoc` protobuf v3 `pbbp2` wire codec
+    with multi-fragment reassembly, `ping`/`pong` keepalive, `2 × PingInterval` stale-connection
+    detection triggering fresh endpoint handshakes, `< 3s` event/card ACKs, and graceful cancel-drain
+    on `pi daemon reload`. `FeishuChannelPlugin` depends strictly on `pi-plugin` (`features = ["channel"]`)
+    and standard HTTP/WS crates (never `pi-daemon` or `pi-coding`), and also supports external
+    `cdylib` packaging via `examples/feishu_cdylib.rs` (`--features native`).
+  - **1A/2A routing & 3s synchronous card callbacks:** P2P messages default to the main session and
+    fork on `root_id`; group messages verify `@Bot` against cached `bot_open_id` (`GET /bot/v3/info`)
+    and reply with `reply_in_thread: true`. `card.action.trigger` handles Schema 2.0 approval buttons
+    (`Approve` / `Reject` / embedded `revise_form`) and live Stop buttons synchronously within 3s,
+    returning warning-only toasts without mutating the card on non-owner clicks (`receipt.ignored`)
+    and locked zero-button Schema 2.0 cards on owner decisions.
+  - **CardKit v1 streaming + `PATCH` auto-fallback & lossless 300ms live progress bridge:**
+    `DaemonEngine` taps a lossless unbounded channel from `DaemonLiveEvent`s into a 300ms throttled
+    bridge driving `ChannelPluginDriver::update_live_progress` (immediately flushing terminal
+    `AwaitingApproval`/`Completed`/`Failed`/`Interrupted` transitions). `FeishuChannelPlugin` creates
+    CardKit v1 Schema 2.0 streaming cards (`streaming_mode: true`) with per-thread monotonic
+    `sequence` updates, >28KB UTF-8/code-fence safe Markdown chunking, and unconditional
+    `PATCH /cardkit/v1/cards/:id/settings` (`streaming_mode: false`) close on every exit path;
+    `FeishuCardMode::Auto` latches a transparent fallback to `PATCH /im/v1/messages/:id` on
+    `403`/`99991672` missing-scope errors. `NotifyingInboxSink` also automatically enqueues a
+    `DirectReply` confirmation receipt whenever `AdmitOutcome::Paired` binds a new owner.
+  - **Bidirectional attachments & `OutboxSendTool` security fence:** Inbound images (`image` /
+    multi-image `post`) and files download with a 1.2s fast-path ACK budget (and bounded async
+    fallback) into `0700`/`0600` `<agent_dir>/daemon/attachments/feishu/<message_id>/` (7-day
+    startup GC; SQLite `state.db` stores only local paths, never raw image bytes). `CodingDaemonSessionRunner`
+    loads staged images via `pi-media` into `SessionInput.images` while stripping non-image local
+    paths for `GuestOncall`. Outbound attachments (`outbox_send` `path`) are fenced at the host:
+    `GuestOncall` is hard-denied, while Owner sessions canonicalize paths against active workspace /
+    worktree / `daemon/attachments` / temp roots and block sensitive paths (`~/.ssh`, `~/.aws`,
+    `auth.json`, `mcp-auth.json`, `channels.json`, `state.db`, `.env*`) before uploading via
+    `POST /im/v1/images` (embedded `img` in card) or `POST /im/v1/files` (follow-up `file` message).
+  - **`<agent_dir>/channels.json` (`0600`) & env fallback (`apps/pi-cli`):** `apps/pi-cli` loads
+    `<agent_dir>/channels.json` inside `ChannelDiscoveryConfig::build_factories` (rejecting
+    symlinks, non-regular files, and Unix modes with `mode & 0o077 != 0` with exit code `64`
+    without echoing secrets, defaulting `attachment_dir` to `<agent_dir>/daemon/attachments/feishu`,
+    and falling back to `FEISHU_APP_ID`/`FEISHU_APP_SECRET`/`FEISHU_DOMAIN`/`FEISHU_CARD_MODE`
+    when no `"feishu"` section is configured), participating in atomic `pi daemon reload` rollback
+    without clobbering active webhook handles.
 - **`daemon.sock` NDJSON streaming & takeover seam:** Beyond management requests (`Status`,
   `Reload`, `Stop`, `Pair`, `Approve`, `Reject`, `Revise`, `Handoff`, `WorktreeList`,
   `WorktreePrune`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial

@@ -32,6 +32,7 @@ rpassword = "7.4"
 pi-agent.workspace = true
 pi-acp.workspace = true
 pi-daemon.workspace = true
+pi-plugin-feishu.workspace = true
 pi-rpc.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
@@ -77,7 +78,7 @@ uuid = { version = "1.18.1", features = ["v7"] }
 rustix = { version = "1", features = ["fs", "termios", "process"] }
 
 [dev-dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true

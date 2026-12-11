@@ -1,8 +1,9 @@
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use pi_coding::{
@@ -11,13 +12,14 @@ use pi_coding::{
 use pi_core::Environment;
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
-    DaemonStore, EXIT_FATAL_STORAGE, GlobalTimerTicker, LOCAL_WEBHOOK_CHANNEL_ID,
-    LocalWebhookChannelPlugin, LocalWebhookOptions, OncallGroupSpec, PairingService,
-    PrivateDaemonDir, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
+    DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
+    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OncallGroupSpec,
+    PairingService, PrivateDaemonDir, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
     run_supervisor_with_options,
 };
-use pi_plugin::channel::{ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
+use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
+use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_settings::SettingsManager;
 use serde_json::json;
@@ -401,6 +403,14 @@ async fn run_start(
                 );
                 return Ok(EXIT_FATAL_STORAGE);
             }
+            if exit_status.code() == Some(EXIT_INVALID_INPUT) {
+                eprintln!(
+                    "pi: daemon halted on invalid configuration ({}):\n{}",
+                    log_path.display(),
+                    log_tail
+                );
+                return Ok(EXIT_INVALID_INPUT);
+            }
             return Err(format!(
                 "background daemon exited prematurely with {exit_status} (log {}):\n{log_tail}",
                 log_path.display()
@@ -454,6 +464,271 @@ async fn run_start(
     }
 }
 
+const CHANNELS_CONFIG_FILE_NAME: &str = "channels.json";
+const MAX_CHANNELS_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn default_feishu_attachment_dir(agent_dir: &Path) -> PathBuf {
+    agent_dir
+        .join("daemon")
+        .join("attachments")
+        .join(FEISHU_CHANNEL_ID)
+}
+
+fn redact_secret(message: &str, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => message.replace(sec, "<redacted>"),
+        None => message.to_owned(),
+    }
+}
+
+fn parse_feishu_card_mode_env(raw: &str) -> Result<FeishuCardMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(FeishuCardMode::Auto),
+        "cardkit" => Ok(FeishuCardMode::CardKit),
+        "patch" => Ok(FeishuCardMode::Patch),
+        other => Err(format!(
+            "invalid FEISHU_CARD_MODE `{other}`: expected `auto`, `cardkit`, or `patch`"
+        )),
+    }
+}
+
+fn open_private_channels_file(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    opts.open(path)
+        .map_err(|err| format!("failed opening {}: {err}", path.display()))
+}
+
+fn validate_feishu_options_with_env<F>(options: &FeishuOptions, get_env: &F) -> Result<(), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if options.channel_id.trim().is_empty() {
+        return Err("Feishu channelId must not be empty".to_owned());
+    }
+    if options.app_id.trim().is_empty() {
+        return Err("Feishu appId must not be empty".to_owned());
+    }
+    options.resolve_base_url().map_err(|err| err.to_string())?;
+    if let Some(raw_var) = options.app_secret_env.as_deref() {
+        let var_name = raw_var.trim();
+        if var_name.is_empty() {
+            return Err("Feishu appSecretEnv must not be empty".to_owned());
+        }
+        let value = get_env(var_name)
+            .ok_or_else(|| format!("Feishu appSecretEnv `{var_name}` is not set"))?;
+        if value.trim().is_empty() {
+            return Err(format!("Feishu appSecretEnv `{var_name}` is empty"));
+        }
+    } else if let Some(raw_secret) = options.app_secret.as_deref() {
+        if raw_secret.trim().is_empty() {
+            return Err("Feishu appSecret must not be empty".to_owned());
+        }
+    } else {
+        return Err("Feishu requires either appSecretEnv or appSecret".to_owned());
+    }
+    Ok(())
+}
+
+fn load_feishu_channel_options(agent_dir: &Path) -> Result<Option<FeishuOptions>, String> {
+    load_feishu_channel_options_with_env(agent_dir, |key| std::env::var(key).ok())
+}
+
+fn load_feishu_channel_options_with_env<F>(
+    agent_dir: &Path,
+    get_env: F,
+) -> Result<Option<FeishuOptions>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let path = agent_dir.join(CHANNELS_CONFIG_FILE_NAME);
+    let env_secret = get_env("FEISHU_APP_SECRET")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to load {}: symbolic links are not allowed for channel credentials",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to load {}: expected a regular file",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "refusing to load {}: permissions {:04o} allow group/other access; fix with `chmod 600 {}`",
+                        path.display(),
+                        mode,
+                        path.display()
+                    ));
+                }
+            }
+
+            let file = open_private_channels_file(&path)?;
+            let opened_meta = file
+                .metadata()
+                .map_err(|err| format!("failed inspecting opened {}: {err}", path.display()))?;
+            if !opened_meta.is_file() {
+                return Err(format!(
+                    "refusing to load {}: expected a regular file",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = opened_meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "refusing to load {}: permissions {:04o} allow group/other access; fix with `chmod 600 {}`",
+                        path.display(),
+                        mode,
+                        path.display()
+                    ));
+                }
+            }
+            if opened_meta.len() > MAX_CHANNELS_CONFIG_BYTES {
+                return Err(format!(
+                    "refusing to load {}: file size exceeds {} bytes",
+                    path.display(),
+                    MAX_CHANNELS_CONFIG_BYTES
+                ));
+            }
+
+            let mut raw = String::new();
+            file.take(MAX_CHANNELS_CONFIG_BYTES + 1)
+                .read_to_string(&mut raw)
+                .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+            if raw.len() as u64 > MAX_CHANNELS_CONFIG_BYTES {
+                return Err(format!(
+                    "refusing to load {}: file size exceeds {} bytes",
+                    path.display(),
+                    MAX_CHANNELS_CONFIG_BYTES
+                ));
+            }
+
+            let root: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                // Never echo raw channels.json contents or secret bytes in syntax errors.
+                format!(
+                    "failed parsing {} as JSON at line {}, column {}",
+                    path.display(),
+                    err.line(),
+                    err.column()
+                )
+            })?;
+            let Some(root_obj) = root.as_object() else {
+                return Err(format!(
+                    "{} must contain a top-level JSON object",
+                    path.display()
+                ));
+            };
+
+            if let Some(feishu_val) = root_obj.get(FEISHU_CHANNEL_ID)
+                && !feishu_val.is_null()
+            {
+                let inline_secret = feishu_val
+                    .as_object()
+                    .and_then(|obj| obj.get("appSecret"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+
+                let mut options: FeishuOptions = serde_json::from_value(feishu_val.clone())
+                    .map_err(|err| {
+                        let msg = redact_secret(&err.to_string(), inline_secret.as_deref());
+                        let msg = redact_secret(&msg, env_secret.as_deref());
+                        format!(
+                            "invalid `feishu` configuration in {}: {msg}",
+                            path.display()
+                        )
+                    })?;
+
+                if !options.enabled {
+                    return Ok(None);
+                }
+
+                if options
+                    .attachment_dir
+                    .as_ref()
+                    .is_none_or(|dir| dir.as_os_str().is_empty())
+                {
+                    options.attachment_dir = Some(default_feishu_attachment_dir(agent_dir));
+                }
+
+                validate_feishu_options_with_env(&options, &get_env).map_err(|err| {
+                    let msg = redact_secret(&err, inline_secret.as_deref());
+                    let msg = redact_secret(&msg, env_secret.as_deref());
+                    format!(
+                        "invalid `feishu` configuration in {}: {msg}",
+                        path.display()
+                    )
+                })?;
+
+                return Ok(Some(options));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed inspecting {}: {err}", path.display()));
+        }
+    }
+
+    let Some(app_id) = get_env("FEISHU_APP_ID")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    if env_secret.is_none() {
+        return Err("FEISHU_APP_ID is set but FEISHU_APP_SECRET is missing".to_owned());
+    }
+
+    let domain = get_env("FEISHU_DOMAIN")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| FEISHU_CHANNEL_ID.to_owned());
+    let card_mode = match get_env("FEISHU_CARD_MODE")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => parse_feishu_card_mode_env(&raw)?,
+        None => FeishuCardMode::default(),
+    };
+
+    let options = FeishuOptions {
+        enabled: true,
+        domain,
+        app_id,
+        app_secret: None,
+        app_secret_env: Some("FEISHU_APP_SECRET".to_owned()),
+        card_mode,
+        attachment_dir: Some(default_feishu_attachment_dir(agent_dir)),
+        ..FeishuOptions::default()
+    };
+
+    validate_feishu_options_with_env(&options, &get_env).map_err(|err| {
+        let msg = redact_secret(&err, env_secret.as_deref());
+        format!("invalid Feishu environment configuration: {msg}")
+    })?;
+
+    Ok(Some(options))
+}
+
 #[derive(Clone)]
 struct ChannelDiscoveryConfig {
     cwd: PathBuf,
@@ -462,11 +737,11 @@ struct ChannelDiscoveryConfig {
     explicit_native_plugins: Vec<PathBuf>,
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<String>,
-    latest_webhook: Arc<Mutex<Option<Arc<LocalWebhookChannelPlugin>>>>,
+    tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
 }
 
 impl ChannelDiscoveryConfig {
-    fn build_factories(&self) -> Result<Vec<ChannelPluginFactory>, String> {
+    fn build_factories(&self, ctx: &PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> {
         let mut loader_opts = NativePluginLoaderOptions::new(&self.cwd, &self.agent_dir);
         loader_opts.project_trusted = self.project_trusted;
         loader_opts
@@ -490,6 +765,16 @@ impl ChannelDiscoveryConfig {
             })
             .collect();
 
+        // Load and prepare Feishu channel BEFORE touching `tracked_webhooks` so invalid
+        // `channels.json` or env configuration fails atomically without disturbing live state.
+        if let Some(feishu_options) = load_feishu_channel_options(&self.agent_dir)?
+            && let Some(feishu_plugin) =
+                <FeishuChannelPlugin as ChannelPlugin>::prepare(ctx, feishu_options)
+                    .map_err(|err| err.to_string())?
+        {
+            factories.push(ChannelPluginFactory::pinned(Arc::new(feishu_plugin)));
+        }
+
         if let Some(ref secret) = self.webhook_secret
             && !secret.trim().is_empty()
         {
@@ -499,16 +784,15 @@ impl ChannelDiscoveryConfig {
             }
             let webhook =
                 Arc::new(LocalWebhookChannelPlugin::new(opts).map_err(|e| e.to_string())?);
-            *self
-                .latest_webhook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&webhook));
+            {
+                let mut tracked = self
+                    .tracked_webhooks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracked.retain(|weak| weak.strong_count() > 0);
+                tracked.push(Arc::downgrade(&webhook));
+            }
             factories.push(ChannelPluginFactory::pinned(webhook));
-        } else {
-            *self
-                .latest_webhook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
 
         Ok(factories)
@@ -637,8 +921,8 @@ async fn run_single_daemon_worker(
     .build();
     let prepare_context = PrepareContext::new(env);
 
-    let latest_webhook: Arc<Mutex<Option<Arc<LocalWebhookChannelPlugin>>>> =
-        Arc::new(Mutex::new(None));
+    let tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -646,7 +930,7 @@ async fn run_single_daemon_worker(
         explicit_native_plugins: config.native_plugins.clone(),
         webhook_addr,
         webhook_secret: webhook_secret.clone(),
-        latest_webhook: Arc::clone(&latest_webhook),
+        tracked_webhooks: Arc::clone(&tracked_webhooks),
     };
 
     if webhook_secret.is_some() {
@@ -667,7 +951,7 @@ async fn run_single_daemon_worker(
     }
 
     let initial_factories = discovery
-        .build_factories()
+        .build_factories(&prepare_context)
         .map_err(DaemonError::InvalidInput)?;
     let channel_driver = Arc::new(
         ChannelPluginDriver::prepare(&prepare_context, initial_factories)
@@ -680,16 +964,20 @@ async fn run_single_daemon_worker(
         prepare_context,
         channel_reload_fn: Some(Arc::new({
             let discovery = discovery.clone();
-            move |_ctx| discovery.build_factories()
+            move |ctx| discovery.build_factories(ctx)
         })),
         webhook_addr_probe: Some(Arc::new({
-            let latest_webhook = Arc::clone(&latest_webhook);
+            let tracked_webhooks = Arc::clone(&tracked_webhooks);
             move || {
-                latest_webhook
+                let mut guard = tracked_webhooks
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .and_then(|plugin| plugin.local_addr())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.retain(|weak| weak.strong_count() > 0);
+                guard
+                    .iter()
+                    .rev()
+                    .filter_map(Weak::upgrade)
+                    .find_map(|plugin| plugin.local_addr())
             }
         })),
         ..DaemonEngineOptions::default()
@@ -1077,5 +1365,148 @@ mod tests {
                 .expect("parse --approve trust flag with prompt");
         assert!(parsed_flag_prompt.approve);
         assert!(parsed_flag_prompt.command.is_none());
+    }
+
+    #[test]
+    fn load_feishu_channel_options_enforces_0600_populates_attachment_dir_and_supports_env_fallback()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path();
+        let channels_path = agent_dir.join("channels.json");
+        let no_env = |_key: &str| -> Option<String> { None };
+
+        // 1. No file + no env -> Ok(None).
+        assert!(
+            load_feishu_channel_options_with_env(agent_dir, no_env)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Env fallback: FEISHU_APP_ID without FEISHU_APP_SECRET fails clearly.
+        let missing_secret_err = load_feishu_channel_options_with_env(agent_dir, |key| match key {
+            "FEISHU_APP_ID" => Some("cli_env_1".to_owned()),
+            _ => None,
+        })
+        .expect_err("missing FEISHU_APP_SECRET must error");
+        assert!(
+            missing_secret_err.contains("FEISHU_APP_ID is set but FEISHU_APP_SECRET is missing"),
+            "unexpected error: {missing_secret_err}"
+        );
+
+        // 3. Env fallback: valid FEISHU_APP_ID + FEISHU_APP_SECRET + FEISHU_DOMAIN + FEISHU_CARD_MODE.
+        let env_opts = load_feishu_channel_options_with_env(agent_dir, |key| match key {
+            "FEISHU_APP_ID" => Some("cli_env_1".to_owned()),
+            "FEISHU_APP_SECRET" => Some("sec_env_1".to_owned()),
+            "FEISHU_DOMAIN" => Some("lark".to_owned()),
+            "FEISHU_CARD_MODE" => Some("patch".to_owned()),
+            _ => None,
+        })
+        .expect("valid env fallback")
+        .expect("feishu options present");
+        assert_eq!(env_opts.app_id, "cli_env_1");
+        assert_eq!(env_opts.domain, "lark");
+        assert_eq!(env_opts.card_mode, FeishuCardMode::Patch);
+        assert_eq!(
+            env_opts.app_secret_env.as_deref(),
+            Some("FEISHU_APP_SECRET")
+        );
+        assert_eq!(
+            env_opts.attachment_dir,
+            Some(agent_dir.join("daemon").join("attachments").join("feishu"))
+        );
+
+        // 4. Valid 0600 channels.json with sibling channel section + omitted attachmentDir.
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "slack": { "enabled": false },
+                "feishu": {
+                    "enabled": true,
+                    "domain": "feishu",
+                    "appId": "cli_file_1",
+                    "appSecret": "sec_file_secret_xyz"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let file_opts = load_feishu_channel_options_with_env(agent_dir, no_env)
+            .expect("valid 0600 channels.json")
+            .expect("feishu options present");
+        assert_eq!(file_opts.app_id, "cli_file_1");
+        assert_eq!(
+            file_opts.attachment_dir,
+            Some(agent_dir.join("daemon").join("attachments").join("feishu"))
+        );
+
+        // 5. Explicit `"enabled": false` returns Ok(None) even if FEISHU_APP_ID env is set.
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "feishu": {
+                    "enabled": false,
+                    "appId": "cli_disabled"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_feishu_channel_options_with_env(agent_dir, |key| match key {
+                "FEISHU_APP_ID" => Some("cli_env_should_not_override".to_owned()),
+                "FEISHU_APP_SECRET" => Some("sec_env".to_owned()),
+                _ => None,
+            })
+            .expect("disabled feishu should succeed")
+            .is_none()
+        );
+
+        // 6. channels.json without `"feishu"` key falls back cleanly to env vars.
+        fs::write(&channels_path, r#"{"slack": {"enabled": false}}"#).unwrap();
+        let fallback_opts = load_feishu_channel_options_with_env(agent_dir, |key| match key {
+            "FEISHU_APP_ID" => Some("cli_env_fallback".to_owned()),
+            "FEISHU_APP_SECRET" => Some("sec_env_fallback".to_owned()),
+            _ => None,
+        })
+        .expect("env fallback when feishu section absent")
+        .expect("feishu options present");
+        assert_eq!(fallback_opts.app_id, "cli_env_fallback");
+
+        // 7. Unknown field inside `feishu` fails without leaking `appSecret`.
+        let sentinel = "super_secret_never_leak_554433";
+        fs::write(
+            &channels_path,
+            serde_json::to_string_pretty(&json!({
+                "feishu": {
+                    "appId": "cli_bad",
+                    "appSecret": sentinel,
+                    "unknownKey": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = load_feishu_channel_options_with_env(agent_dir, no_env)
+            .expect_err("unknown feishu key must fail");
+        assert!(!err.contains(sentinel), "error leaked appSecret: {err}");
+
+        // 8. 0644 permissions rejected on Unix without leaking secret.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let perm_err = load_feishu_channel_options_with_env(agent_dir, no_env)
+                .expect_err("0644 channels.json must be rejected");
+            assert!(
+                perm_err.contains("chmod 600"),
+                "unexpected error: {perm_err}"
+            );
+            assert!(!perm_err.contains(sentinel));
+        }
     }
 }
