@@ -9,6 +9,12 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[[example]]
+name = "budget-cdylib"
+path = "examples/budget_cdylib.rs"
+crate-type = ["cdylib"]
+required-features = ["native"]
+
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
@@ -21,11 +27,13 @@ chrono-tz = "0.10.4"
 pi-core.workspace = true
 pi-plugin.workspace = true
 rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+pi-agent.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support = { path = "../../../crates/pi-test-support" }

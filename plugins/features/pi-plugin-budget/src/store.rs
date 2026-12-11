@@ -175,8 +175,8 @@ impl BudgetStore for InMemoryBudgetStore {
                 None => !e.is_subscription,
             })
             .map(|e| e.cost_usd)
-            .sum();
-        Ok(sum)
+            .fold(0.0_f64, |acc, v| acc + v);
+        Ok(if sum == 0.0 { 0.0 } else { sum })
     }
 
     fn record_calibration(&self, entry: &CalibrationEntry) -> Result<(), String> {
@@ -198,8 +198,8 @@ impl BudgetStore for InMemoryBudgetStore {
             .iter()
             .filter(|c| c.scope_key == scope_key && c.cycle_start_ms == cycle_start_ms)
             .map(|c| c.delta_usd)
-            .sum();
-        Ok(sum)
+            .fold(0.0_f64, |acc, v| acc + v);
+        Ok(if sum == 0.0 { 0.0 } else { sum })
     }
 
     fn breakdown(
