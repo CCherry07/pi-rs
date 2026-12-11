@@ -871,7 +871,7 @@ impl Tool for ChannelThreadContextTool {
     }
 }
 
-fn to_raw_json(value: &serde_json::Value) -> Result<Arc<RawValue>, ToolError> {
+pub(crate) fn to_raw_json(value: &serde_json::Value) -> Result<Arc<RawValue>, ToolError> {
     let bytes = serde_json::to_vec(value).map_err(|err| ToolError::Execution(err.to_string()))?;
     pi_core::json::parse_raw_value(&bytes).map_err(ToolError::from)
 }

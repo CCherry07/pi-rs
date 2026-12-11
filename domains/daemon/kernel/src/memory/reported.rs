@@ -110,6 +110,25 @@ pub fn load_task_checkpoint(
     store.with_conn(|conn| load_task_checkpoint_in_conn(conn, ws))
 }
 
+pub fn clear_task_checkpoint(store: &DaemonStore, scope_key: &str) -> Result<bool, DaemonError> {
+    let scope_key = require_non_empty(scope_key, "checkpoint.scope_key")?;
+    store.with_immediate_tx(|tx| {
+        let deleted = if scope_key == "global" {
+            tx.execute(
+                "DELETE FROM task_checkpoints WHERE scope_key = 'global' OR workspace IS NULL",
+                [],
+            )
+        } else {
+            tx.execute(
+                "DELETE FROM task_checkpoints WHERE scope_key = ?1 OR workspace = ?1",
+                params![scope_key],
+            )
+        }
+        .map_err(classify_sqlite_error)?;
+        Ok(deleted > 0)
+    })
+}
+
 pub fn recent_notifications_prompt(
     store: &DaemonStore,
     workspace: Option<&str>,
@@ -395,12 +414,6 @@ fn single_line_truncated(text: &str, max_bytes: usize) -> String {
 }
 
 fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
-        return;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    text.truncate(cut);
+    let valid_len = super::truncate_utf8_at_char_boundary(text, max_bytes).len();
+    text.truncate(valid_len);
 }

@@ -244,7 +244,7 @@ fn is_lock_contention(error: &std::io::Error) -> bool {
         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -456,18 +456,22 @@ fn validate_nearest_existing_ancestor(target: &Path) -> Result<(), DaemonError> 
 }
 
 fn prepare_private_daemon_dir(daemon_dir: &Path) -> Result<(), DaemonError> {
-    match std::fs::symlink_metadata(daemon_dir) {
+    ensure_private_dir_0700(daemon_dir, "daemon")
+}
+
+pub(crate) fn ensure_private_dir_0700(path: &Path, label: &str) -> Result<(), DaemonError> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err(DaemonError::InsecurePath(format!(
-                    "daemon directory {} must not be a symlink",
-                    daemon_dir.display()
+                    "{label} directory {} must not be a symlink",
+                    path.display()
                 )));
             }
             if !metadata.is_dir() {
                 return Err(DaemonError::InsecurePath(format!(
-                    "daemon path {} is not a directory",
-                    daemon_dir.display()
+                    "{label} path {} is not a directory",
+                    path.display()
                 )));
             }
             #[cfg(unix)]
@@ -476,17 +480,17 @@ fn prepare_private_daemon_dir(daemon_dir: &Path) -> Result<(), DaemonError> {
                 let mode = metadata.permissions().mode() & 0o777;
                 if (mode & 0o022) != 0 {
                     return Err(DaemonError::InsecurePath(format!(
-                        "daemon directory {} has group/world-writable permissions ({mode:04o})",
-                        daemon_dir.display()
+                        "{label} directory {} has group/world-writable permissions ({mode:04o})",
+                        path.display()
                     )));
                 }
                 if mode != 0o700 {
-                    std::fs::set_permissions(daemon_dir, std::fs::Permissions::from_mode(0o700))?;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
             Ok(())
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => create_dir_0700_single(daemon_dir),
+        Err(error) if error.kind() == ErrorKind::NotFound => create_dir_0700_single(path),
         Err(error) => Err(DaemonError::Io(error)),
     }
 }

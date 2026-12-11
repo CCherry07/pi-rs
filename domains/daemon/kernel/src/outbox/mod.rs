@@ -761,6 +761,10 @@ impl DurableOutbox {
         reported::load_task_checkpoint(&self.store, workspace)
     }
 
+    pub fn clear_task_checkpoint(&self, scope_key: &str) -> Result<bool, DaemonError> {
+        reported::clear_task_checkpoint(&self.store, scope_key)
+    }
+
     pub fn recent_notifications_prompt(
         &self,
         workspace: Option<&str>,
