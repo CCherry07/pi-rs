@@ -217,6 +217,7 @@ fn extract_interactive_card_text(raw_content: &str) -> Option<String> {
         .and_then(|h| h.get("title"))
         .and_then(|t| t.get("content"))
         .and_then(Value::as_str)
+        .or_else(|| parsed.get("title").and_then(Value::as_str))
         .and_then(|s| non_empty_trimmed(Some(s)))
     {
         parts.push(title.to_owned());
@@ -235,11 +236,86 @@ fn extract_interactive_card_text(raw_content: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn is_simplified_inline_row(items: &[Value]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|item| {
+            item.as_object()
+                .and_then(|map| map.get("tag"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|tag| matches!(tag, "text" | "a" | "at"))
+        })
+}
+
+fn format_card_link(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let link_text = map
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let href = map
+        .get("href")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !link_text.is_empty() && !href.is_empty() && link_text != href {
+        Some(format!("{link_text} ({href})"))
+    } else if !link_text.is_empty() {
+        Some(link_text.to_owned())
+    } else if !href.is_empty() {
+        Some(href.to_owned())
+    } else {
+        None
+    }
+}
+
 fn collect_card_text(node: &Value, out: &mut Vec<String>) {
     match node {
         Value::Array(items) => {
-            for item in items {
-                collect_card_text(item, out);
+            if is_simplified_inline_row(items) {
+                let mut row = String::new();
+                for item in items {
+                    let Some(map) = item.as_object() else {
+                        continue;
+                    };
+                    let tag = map
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    match tag {
+                        "text" => {
+                            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                                row.push_str(text);
+                            }
+                        }
+                        "a" => {
+                            if let Some(link) = format_card_link(map) {
+                                row.push_str(&link);
+                            }
+                        }
+                        "at" => {
+                            if let Some(name) = map
+                                .get("user_name")
+                                .or_else(|| map.get("name"))
+                                .and_then(Value::as_str)
+                                .and_then(|s| non_empty_trimmed(Some(s)))
+                            {
+                                row.push('@');
+                                row.push_str(name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let trimmed = row.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            } else {
+                for item in items {
+                    collect_card_text(item, out);
+                }
             }
         }
         Value::Object(map) => {
@@ -252,15 +328,39 @@ fn collect_card_text(node: &Value, out: &mut Vec<String>) {
                 "markdown" | "lark_md" | "plain_text" => {
                     if let Some(content) = map
                         .get("content")
+                        .or_else(|| map.get("text"))
                         .and_then(Value::as_str)
                         .and_then(|s| non_empty_trimmed(Some(s)))
                     {
                         out.push(content.to_owned());
                     }
                 }
+                "text" => {
+                    if let Some(text) = map
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| non_empty_trimmed(Some(s)))
+                    {
+                        out.push(text.to_owned());
+                    }
+                }
+                "a" => {
+                    if let Some(link) = format_card_link(map) {
+                        out.push(link);
+                    }
+                }
                 "div" => {
                     if let Some(text_obj) = map.get("text") {
                         collect_card_text(text_obj, out);
+                    }
+                    if let Some(fields) = map.get("fields").and_then(Value::as_array) {
+                        for field in fields {
+                            if let Some(text_obj) = field.get("text") {
+                                collect_card_text(text_obj, out);
+                            } else {
+                                collect_card_text(field, out);
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -404,6 +504,23 @@ mod tests {
                                         "has_more": false,
                                         "items": [
                                             {
+                                                "message_id": "om_t4",
+                                                "thread_id": "omt_99",
+                                                "msg_type": "interactive",
+                                                "create_time": "1730000004000",
+                                                "deleted": false,
+                                                "sender": { "id": "cli_bot_1", "id_type": "app_id", "sender_type": "app" },
+                                                "body": {
+                                                    "content": json!({
+                                                        "title": "Simplified Reply",
+                                                        "elements": [[
+                                                            { "tag": "text", "text": "Merged fix in " },
+                                                            { "tag": "a", "text": "PR #42", "href": "https://example.com/pr/42" }
+                                                        ]]
+                                                    }).to_string()
+                                                }
+                                            },
+                                            {
                                                 "message_id": "om_t3",
                                                 "thread_id": "omt_99",
                                                 "msg_type": "interactive",
@@ -414,7 +531,17 @@ mod tests {
                                                     "content": json!({
                                                         "schema": "2.0",
                                                         "header": { "title": { "tag": "plain_text", "content": "Summary" } },
-                                                        "body": { "elements": [{ "tag": "markdown", "content": "Patched auth retry." }] }
+                                                        "body": {
+                                                            "elements": [
+                                                                { "tag": "markdown", "content": "Patched auth retry." },
+                                                                {
+                                                                    "tag": "div",
+                                                                    "fields": [
+                                                                        { "text": { "tag": "lark_md", "content": "**Status**: Green" } }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        }
                                                     }).to_string()
                                                 }
                                             },
@@ -603,12 +730,20 @@ mod tests {
         )
         .await
         .expect("fetch omt thread context");
-        assert_eq!(omt_msgs.len(), 3);
+        assert_eq!(omt_msgs.len(), 4);
         assert_eq!(omt_msgs[0].external_message_id, "om_t1");
         assert_eq!(omt_msgs[1].external_message_id, "om_t2");
         assert_eq!(omt_msgs[2].external_message_id, "om_t3");
         assert!(omt_msgs[2].text.contains("Summary"));
         assert!(omt_msgs[2].text.contains("Patched auth retry."));
+        assert!(omt_msgs[2].text.contains("**Status**: Green"));
+        assert_eq!(omt_msgs[3].external_message_id, "om_t4");
+        assert!(omt_msgs[3].text.contains("Simplified Reply"));
+        assert!(
+            omt_msgs[3]
+                .text
+                .contains("Merged fix in PR #42 (https://example.com/pr/42)")
+        );
 
         let queries = state.queries.lock().await;
         assert_eq!(

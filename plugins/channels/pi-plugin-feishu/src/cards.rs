@@ -44,34 +44,54 @@ pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String>
     let mut current = String::new();
     let mut open_fence: Option<OpenFence> = None;
     let mut current_has_fence_body = false;
+    // Byte offset in `current` where `\n<open_line>` was appended after preceding prose.
+    let mut fence_open_offset: Option<usize> = None;
 
     for raw_line in body.split('\n') {
         let line = raw_line.trim_end_matches('\r');
 
         // 1. Opening a fenced code block while outside any fence.
         if open_fence.is_none()
-            && let Some(new_fence) = parse_opening_fence(line)
+            && let Some(mut new_fence) = parse_opening_fence(line)
         {
             let close_len = new_fence.close_line.len();
-            let min_needed_after_open = line.len() + 1 + close_len + 2;
-            if !current.is_empty() && current.len() + 1 + min_needed_after_open > max_bytes {
-                chunks.push(std::mem::take(&mut current));
-            }
+            // Reserve space for `\n` + max UTF-8 scalar (4 bytes) + `\n` + closing fence so the
+            // first code line can always place at least one multi-byte character without overflow.
+            let min_body_and_close = 1 + 4 + 1 + close_len;
 
-            let sep = usize::from(!current.is_empty());
-            if current.len() + sep + line.len() + 1 + close_len <= max_bytes {
-                if !current.is_empty() {
-                    current.push('\n');
+            if let Some(max_open_len) = max_bytes.checked_sub(min_body_and_close)
+                && max_open_len >= close_len
+            {
+                if new_fence.open_line.len() > max_open_len {
+                    let trimmed_open = new_fence.open_line.trim_start();
+                    new_fence.open_line =
+                        truncate_utf8_prefix_exact(trimmed_open, max_open_len).to_owned();
                 }
-                current.push_str(line);
+
+                let min_fence_block_bytes = new_fence.open_line.len() + min_body_and_close;
+                if !current.is_empty() && current.len() + 1 + min_fence_block_bytes > max_bytes {
+                    chunks.push(std::mem::take(&mut current));
+                }
+
+                if !current.is_empty() {
+                    fence_open_offset = Some(current.len());
+                    current.push('\n');
+                } else {
+                    fence_open_offset = None;
+                }
+                current.push_str(&new_fence.open_line);
                 open_fence = Some(new_fence);
                 current_has_fence_body = false;
                 continue;
             }
-            // Pathological tiny `max_bytes` smaller than fence overhead: fall through to plain split.
+            // Pathological tiny `max_bytes` smaller than minimal balanced fence overhead:
+            // fall through to plain UTF-8 splitting without entering an unclosable fence state.
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
         }
 
-        // 2. Closing an currently open fenced code block.
+        // 2. Closing a currently open fenced code block.
         if let Some(ref fence) = open_fence
             && is_closing_fence(line, fence)
         {
@@ -92,6 +112,7 @@ pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String>
             }
             open_fence = None;
             current_has_fence_body = false;
+            fence_open_offset = None;
             continue;
         }
 
@@ -112,14 +133,29 @@ pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String>
             continue;
         }
 
-        // Flush accumulated chunk first if it has real content.
-        if !current.is_empty() && (open_fence.is_none() || current_has_fence_body) {
+        // If we opened a fence after preceding prose and haven't emitted any fence body line yet,
+        // flush the preceding prose first so this code line can start cleanly in the next chunk.
+        if let Some(ref fence) = open_fence
+            && !current_has_fence_body
+            && let Some(prose_len) = fence_open_offset.take()
+        {
+            chunks.push(current[..prose_len].to_owned());
+            current = fence.open_line.clone();
+            if current.len() + 1 + line.len() + close_reserve <= max_bytes {
+                current.push('\n');
+                current.push_str(line);
+                current_has_fence_body = true;
+                continue;
+            }
+        } else if !current.is_empty() && (open_fence.is_none() || current_has_fence_body) {
+            // Flush accumulated chunk first if it has real content.
             flush_chunk(
                 &mut chunks,
                 &mut current,
                 &open_fence,
                 &mut current_has_fence_body,
             );
+            fence_open_offset = None;
             let sep_after = usize::from(!current.is_empty());
             if current.len() + sep_after + line.len() + close_reserve <= max_bytes {
                 if !current.is_empty() {
@@ -137,21 +173,41 @@ pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String>
         let mut offset = 0usize;
         while offset < line.len() {
             let rem = &line[offset..];
+            let first_char_len = rem.chars().next().map_or(0, char::len_utf8);
             let sep_now = usize::from(!current.is_empty());
-            let mut active_close_reserve = open_fence
+            let active_close_reserve = open_fence
                 .as_ref()
                 .map_or(0, |fence| 1 + fence.close_line.len());
-            let mut overhead = current.len() + sep_now + active_close_reserve;
+            let overhead = current.len() + sep_now + active_close_reserve;
 
-            if overhead >= max_bytes {
-                // Only reachable for absurdly tiny `max_bytes` smaller than fence overhead itself.
-                if !current.is_empty() {
-                    chunks.push(std::mem::take(&mut current));
+            if overhead + first_char_len > max_bytes {
+                if let Some(ref fence) = open_fence
+                    && !current_has_fence_body
+                    && let Some(prose_len) = fence_open_offset.take()
+                {
+                    chunks.push(current[..prose_len].to_owned());
+                    current = fence.open_line.clone();
+                    continue;
                 }
-                open_fence = None;
-                current_has_fence_body = false;
-                active_close_reserve = 0;
-                overhead = 0;
+                if !current.is_empty() && (open_fence.is_none() || current_has_fence_body) {
+                    flush_chunk(
+                        &mut chunks,
+                        &mut current,
+                        &open_fence,
+                        &mut current_has_fence_body,
+                    );
+                    fence_open_offset = None;
+                    continue;
+                }
+                if !current.is_empty() || open_fence.is_some() {
+                    // Unrecoverable tiny `max_bytes`: discard unclosable opener instead of emitting
+                    // an unbalanced fence or overflowing `max_bytes`.
+                    current.clear();
+                    open_fence = None;
+                    current_has_fence_body = false;
+                    fence_open_offset = None;
+                    continue;
+                }
             }
 
             let avail = max_bytes.saturating_sub(overhead);
@@ -170,13 +226,14 @@ pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String>
             offset += piece.len();
 
             if offset < line.len() {
-                if active_close_reserve > 0 {
+                if open_fence.is_some() {
                     flush_chunk(
                         &mut chunks,
                         &mut current,
                         &open_fence,
                         &mut current_has_fence_body,
                     );
+                    fence_open_offset = None;
                 } else {
                     chunks.push(std::mem::take(&mut current));
                 }
@@ -250,6 +307,17 @@ fn is_closing_fence(line: &str, open: &OpenFence) -> bool {
     let rest = &line[leading_spaces..];
     let count = rest.chars().take_while(|&c| c == open.marker).count();
     count >= open.count && rest[count..].chars().all(|c| c == ' ' || c == '\t')
+}
+
+fn truncate_utf8_prefix_exact(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn split_utf8_prefix_prefer_whitespace(s: &str, max_bytes: usize) -> &str {
@@ -1053,6 +1121,78 @@ mod tests {
             assert_balanced_fences(chunk);
             assert!(chunk.starts_with("~~~python\n"));
         }
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_overflows_or_leaves_unclosed_fences_at_exact_boundaries() {
+        // 1. Prose + fence right at 28KB boundary with 4-byte emoji first char.
+        let cases = vec![
+            (
+                "emoji-at-28658",
+                format!("{}\n```rust\n🚀hello\n```", "a".repeat(28_658)),
+                MAX_CARD_MARKDOWN_BYTES,
+            ),
+            (
+                "emoji-and-more-at-28658",
+                format!("{}\n```rust\n🚀\n```\nmore", "a".repeat(28_658)),
+                MAX_CARD_MARKDOWN_BYTES,
+            ),
+            (
+                "cjk-at-28657",
+                format!("{}\n```rust\n中文\n```", "a".repeat(28_657)),
+                MAX_CARD_MARKDOWN_BYTES,
+            ),
+            (
+                "cjk-at-28658",
+                format!("{}\n```rust\n中文\n```", "a".repeat(28_658)),
+                MAX_CARD_MARKDOWN_BYTES,
+            ),
+            (
+                "prose-then-80-byte-code-line-near-boundary",
+                format!(
+                    "{}\n```rust\n{}\n```",
+                    "a".repeat(28_650),
+                    "let value = compute_something_meaningful_without_splitting(); // 80 bytes approx!!"
+                ),
+                MAX_CARD_MARKDOWN_BYTES,
+            ),
+            (
+                "long-info-string-small-budget",
+                format!("```{}\nhello 🚀 world\n```", "lang".repeat(25)),
+                40,
+            ),
+            (
+                "tiny-budget-multibyte-fence",
+                format!("```rust\n{}\n```", "🚀中文abc".repeat(8)),
+                24,
+            ),
+        ];
+
+        for (label, doc, limit) in cases {
+            let chunks = split_markdown_chunks(&doc, limit);
+            assert!(!chunks.is_empty(), "[{label}] must produce chunks");
+            for (idx, chunk) in chunks.iter().enumerate() {
+                assert!(
+                    chunk.len() <= limit,
+                    "[{label}] chunk {idx} exceeded limit: {} > {limit}\nchunk: {chunk:?}",
+                    chunk.len()
+                );
+                assert_balanced_fences(chunk);
+            }
+        }
+
+        // Specifically verify prose + 80-byte code line flushes prose first so the 80-byte code line stays intact!
+        let code_line =
+            "let value = compute_something_meaningful_without_splitting(); // 80 bytes approx!!";
+        let doc = format!("{}\n```rust\n{code_line}\n```", "a".repeat(28_650));
+        let chunks = split_markdown_chunks(&doc, MAX_CARD_MARKDOWN_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], "a".repeat(28_650));
+        assert!(
+            chunks[1].contains(code_line),
+            "80-byte code line should stay intact in chunk 2, got: {:?}",
+            chunks[1]
+        );
     }
 
     #[tokio::test]

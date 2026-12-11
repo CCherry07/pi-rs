@@ -30,6 +30,9 @@ use crate::{FeishuCardMode, FeishuOptions};
 const PATCH_MIN_THROTTLE_MS: u64 = 1_000;
 /// Bounded uncancelled timeout for best-effort `streaming_mode: false` cleanup calls.
 const STREAMING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum window during which a `Completed` progress card may be replaced in-place by an
+/// arriving `DirectReply` (prevents silent-run cards from being overwritten hours later).
+const COMPLETED_SLOT_REUSE_TTL: Duration = Duration::from_secs(30);
 /// Opportunistic cleanup watermark for idle per-thread slot entries.
 const MAX_CACHED_THREAD_SLOTS: usize = 1_024;
 
@@ -38,10 +41,6 @@ const CARDKIT_PERMISSION_CODES: &[i64] = &[
     99_991_672, // Missing app scope (e.g. cardkit:card:write)
     99_991_671, // No permission / scope mismatch
     99_991_679, // Unauthorized scope
-    200_710,    // CardKit permission denied
-    200_711,    // CardKit access denied
-    300_301,    // CardKit unavailable / unauthorized
-    300_309,    // CardKit forbidden
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +56,7 @@ struct ActiveProgressCard {
     message_id: String,
     sequence: i32,
     streaming_closed: bool,
+    completed: bool,
     last_status_md: String,
     last_body_md: String,
     last_update_at: Instant,
@@ -66,6 +66,10 @@ impl ActiveProgressCard {
     fn next_sequence(&mut self) -> i32 {
         self.sequence = self.sequence.saturating_add(1);
         self.sequence
+    }
+
+    fn is_expired_completed(&self) -> bool {
+        self.completed && self.last_update_at.elapsed() > COMPLETED_SLOT_REUSE_TTL
     }
 }
 
@@ -120,14 +124,15 @@ impl FeishuOutbound {
         snapshot: &RunProgressView,
         signal: AbortSignal,
     ) -> Result<(), ChannelDeliveryError> {
-        if signal.is_aborted() {
+        let is_terminal = is_terminal_progress_stage(snapshot.stage);
+        if !is_terminal && signal.is_aborted() {
             return Err(ChannelDeliveryError::Aborted);
         }
 
         let slot_arc = self.thread_slot(&target.thread);
         let result = {
             let mut slot = slot_arc.lock().await;
-            if is_terminal_progress_stage(snapshot.stage) {
+            if is_terminal {
                 self.handle_terminal_progress(&mut slot, target, snapshot, &signal)
                     .await
             } else {
@@ -193,10 +198,13 @@ impl FeishuOutbound {
                         && let Some(card_id) = active.card_id.clone()
                     {
                         let close_seq = active.next_sequence();
-                        let _ = self
+                        if self
                             .cardkit_close_streaming_mode_guaranteed(&card_id, close_seq)
-                            .await;
-                        active.streaming_closed = true;
+                            .await
+                            .is_ok()
+                        {
+                            active.streaming_closed = true;
+                        }
                     }
                     self.deliver_approval_card(&delivery, &chunks, &embedded_images, &dest, &signal)
                         .await?
@@ -267,14 +275,18 @@ impl FeishuOutbound {
             .as_ref()
             .is_some_and(|card| card.run_id == target.run_id);
         if !matches_active {
-            return Ok(());
+            return if signal.is_aborted() {
+                Err(ChannelDeliveryError::Aborted)
+            } else {
+                Ok(())
+            };
         }
 
         let mut active = slot.active.take().expect("checked matches_active");
         let keep_for_direct_reply = snapshot.stage == RunProgressStage::Completed;
         let terminal_card = build_streaming_progress_card_json(target, snapshot, false);
 
-        let result = match active.mode {
+        let (replace_ok, result) = match active.mode {
             ActiveCardMode::CardKit => {
                 let card_id = active
                     .card_id
@@ -286,35 +298,44 @@ impl FeishuOutbound {
                     .cardkit_replace_card(&card_id, &terminal_card, replace_seq, signal)
                     .await;
 
-                // Review Focus #5: ALWAYS close `streaming_mode: false` on every terminal transition,
-                // even if `PUT /cardkit/v1/cards/:card_id` failed!
+                // Review Focus #5: ALWAYS attempt to close `streaming_mode: false` on every
+                // terminal transition, even if `PUT /cardkit/v1/cards/:card_id` failed or `signal`
+                // was already aborted! Only latch `streaming_closed = true` when close succeeded.
                 let close_res = if !active.streaming_closed {
                     let close_seq = active.next_sequence();
                     let res = self
                         .cardkit_close_streaming_mode_guaranteed(&card_id, close_seq)
                         .await;
-                    active.streaming_closed = true;
+                    if res.is_ok() {
+                        active.streaming_closed = true;
+                    }
                     res
                 } else {
                     Ok(())
                 };
 
-                match (replace_res, close_res) {
+                let replace_ok = replace_res.is_ok();
+                let combined = match (replace_res, close_res) {
                     (Err(err), _) => Err(err.to_delivery_error()),
                     (Ok(()), Err(err)) => Err(err.to_delivery_error()),
                     (Ok(()), Ok(())) => Ok(()),
-                }
+                };
+                (replace_ok, combined)
             }
             ActiveCardMode::Patch => {
                 let patch_res = self
                     .patch_im_message_card(&active.message_id, &terminal_card, signal)
                     .await;
-                active.streaming_closed = true;
-                patch_res.map_err(|err| err.to_delivery_error())
+                let replace_ok = patch_res.is_ok();
+                if replace_ok {
+                    active.streaming_closed = true;
+                }
+                (replace_ok, patch_res.map_err(|err| err.to_delivery_error()))
             }
         };
 
-        if keep_for_direct_reply && result.is_ok() {
+        if keep_for_direct_reply && replace_ok {
+            active.completed = true;
             active.last_update_at = Instant::now();
             slot.active = Some(active);
         }
@@ -433,6 +454,7 @@ impl FeishuOutbound {
                                 message_id,
                                 sequence: 0,
                                 streaming_closed: false,
+                                completed: false,
                                 last_status_md: new_status_md,
                                 last_body_md: new_body_md,
                                 last_update_at: Instant::now(),
@@ -477,6 +499,7 @@ impl FeishuOutbound {
             message_id,
             sequence: 0,
             streaming_closed: false,
+            completed: false,
             last_status_md: new_status_md,
             last_body_md: new_body_md,
             last_update_at: Instant::now(),
@@ -499,7 +522,25 @@ impl FeishuOutbound {
         let first_chunk = chunks.first().map(String::as_str).unwrap_or_default();
         let first_card = build_final_reply_card_json(delivery, first_chunk, images);
 
-        let primary_message_id = if let Some(mut active) = slot.active.take() {
+        let reusable_active = match slot.active.take() {
+            Some(mut active) if active.is_expired_completed() => {
+                // Expired Completed slot (e.g. from a prior SilentRun): do not overwrite ancient
+                // history; best-effort close if a prior PATCH /settings failed before discarding.
+                if active.mode == ActiveCardMode::CardKit
+                    && !active.streaming_closed
+                    && let Some(card_id) = active.card_id.clone()
+                {
+                    let close_seq = active.next_sequence();
+                    let _ = self
+                        .cardkit_close_streaming_mode_guaranteed(&card_id, close_seq)
+                        .await;
+                }
+                None
+            }
+            other => other,
+        };
+
+        let primary_message_id = if let Some(mut active) = reusable_active {
             match active.mode {
                 ActiveCardMode::CardKit => {
                     let card_id = active
@@ -518,7 +559,9 @@ impl FeishuOutbound {
                         let res = self
                             .cardkit_close_streaming_mode_guaranteed(&card_id, close_seq)
                             .await;
-                        active.streaming_closed = true;
+                        if res.is_ok() {
+                            active.streaming_closed = true;
+                        }
                         res
                     } else {
                         Ok(())
@@ -909,7 +952,11 @@ impl FeishuOutbound {
             }
             slot_arc
                 .try_lock()
-                .map(|slot| slot.active.is_some())
+                .map(|slot| {
+                    slot.active.as_ref().is_some_and(|active| {
+                        !(active.streaming_closed && active.is_expired_completed())
+                    })
+                })
                 .unwrap_or(true)
         });
     }
@@ -1057,7 +1104,9 @@ mod tests {
         next_card_seq: Arc<AtomicUsize>,
         next_msg_seq: Arc<AtomicUsize>,
         cardkit_permission_denied: Arc<AtomicBool>,
+        next_cardkit_create_error: Arc<Mutex<Option<(StatusCode, Value)>>>,
         fail_put_card: Arc<AtomicBool>,
+        fail_next_settings_patch: Arc<AtomicBool>,
         next_send_error: Arc<Mutex<Option<MockSendError>>>,
     }
 
@@ -1099,6 +1148,11 @@ mod tests {
                         state
                             .record("POST", "/open-apis/cardkit/v1/cards".to_owned(), None, body)
                             .await;
+                        if let Some((status, payload)) =
+                            state.next_cardkit_create_error.lock().await.take()
+                        {
+                            return (status, Json(payload));
+                        }
                         if state.cardkit_permission_denied.load(Ordering::SeqCst) {
                             return (
                                 StatusCode::FORBIDDEN,
@@ -1178,6 +1232,12 @@ mod tests {
                                 body,
                             )
                             .await;
+                        if state.fail_next_settings_patch.swap(false, Ordering::SeqCst) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "code": 500, "msg": "simulated settings close failure" })),
+                            );
+                        }
                         (StatusCode::OK, Json(json!({ "code": 0, "msg": "ok" })))
                     },
                 ),
@@ -1918,5 +1978,357 @@ mod tests {
             );
             assert!(!err.to_string().contains(TEST_SECRET));
         }
+    }
+
+    #[tokio::test]
+    async fn failed_settings_close_does_not_latch_closed_and_retries_on_followup() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("settings-retry");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        let (_abort, signal) = AbortHandle::new();
+
+        // Case A: ApprovalRequest races ahead and its best-effort PATCH /settings fails ->
+        // subsequent AwaitingApproval MUST retry PATCH /settings and succeed!
+        let thread_a = ThreadKey::new("feishu", "oc_retry_appr");
+        let target_a = LiveProgressTarget {
+            thread: thread_a.clone(),
+            external_message_id: None,
+            run_id: "run-appr-retry".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &target_a,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        state.fail_next_settings_patch.store(true, Ordering::SeqCst);
+        outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-appr-race",
+                    thread_a,
+                    OutboundLevel::ApprovalRequest,
+                    "Need approval",
+                )
+                .with_approval_id("appr-race-1"),
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        outbound
+            .update_live_progress(
+                &target_a,
+                &RunProgressView {
+                    stage: RunProgressStage::AwaitingApproval,
+                    headline: Some("Paused".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .expect(
+                "AwaitingApproval must retry PATCH /settings after ApprovalRequest close failed",
+            );
+
+        let calls_a: Vec<RecordedCall> = state
+            .calls()
+            .await
+            .into_iter()
+            .filter(|c| {
+                c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_1/settings"
+            })
+            .collect();
+        assert_eq!(
+            calls_a.len(),
+            2,
+            "AwaitingApproval must retry PATCH /settings when ApprovalRequest's close failed"
+        );
+
+        // Case B: Completed PUT succeeds while PATCH /settings fails ->
+        // slot MUST be retained with streaming_closed=false so arriving DirectReply replaces in-place & retries PATCH /settings!
+        let thread_b = ThreadKey::new("feishu", "oc_retry_done");
+        let target_b = LiveProgressTarget {
+            thread: thread_b.clone(),
+            external_message_id: None,
+            run_id: "run-done-retry".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &target_b,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        state.fail_next_settings_patch.store(true, Ordering::SeqCst);
+        let done_res = outbound
+            .update_live_progress(
+                &target_b,
+                &RunProgressView {
+                    stage: RunProgressStage::Completed,
+                    headline: Some("Done".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await;
+        assert!(
+            done_res.is_err(),
+            "failed PATCH /settings should surface error"
+        );
+
+        let receipt = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-after-failed-close",
+                    thread_b,
+                    OutboundLevel::DirectReply,
+                    "Final reply retrying close",
+                ),
+                signal,
+            )
+            .await
+            .expect("DirectReply should replace retained card and succeed closing streaming_mode");
+        assert_eq!(
+            receipt.external_message_id.as_deref(),
+            Some("om_sent_3"),
+            "DirectReply must replace retained card_2 in-place instead of sending a duplicate"
+        );
+
+        let calls_b: Vec<RecordedCall> = state
+            .calls()
+            .await
+            .into_iter()
+            .filter(|c| {
+                c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_2/settings"
+            })
+            .collect();
+        assert_eq!(
+            calls_b.len(),
+            2,
+            "DirectReply must retry PATCH /settings when Completed's close failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_aborted_signal_on_terminal_progress_still_closes_streaming_mode() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("pre-aborted-terminal");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        let (_live_abort, live_signal) = AbortHandle::new();
+
+        let target = LiveProgressTarget {
+            thread: ThreadKey::new("feishu", "oc_abort_term"),
+            external_message_id: None,
+            run_id: "run-abort-term".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                live_signal,
+            )
+            .await
+            .unwrap();
+
+        let (term_abort, term_signal) = AbortHandle::new();
+        term_abort.abort();
+
+        let err = outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Interrupted,
+                    headline: Some("Cancelled".to_owned()),
+                    ..RunProgressView::default()
+                },
+                term_signal,
+            )
+            .await
+            .expect_err("pre-aborted terminal update should still return Aborted");
+        assert_eq!(err, ChannelDeliveryError::Aborted);
+
+        let settings_calls: Vec<RecordedCall> = state
+            .calls()
+            .await
+            .into_iter()
+            .filter(|c| {
+                c.method == "PATCH" && c.path == "/open-apis/cardkit/v1/cards/card_1/settings"
+            })
+            .collect();
+        assert_eq!(
+            settings_calls.len(),
+            1,
+            "pre-aborted terminal progress MUST still close streaming_mode: false"
+        );
+        let settings_json: Value =
+            serde_json::from_str(settings_calls[0].body["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(settings_json["config"]["streaming_mode"], false);
+    }
+
+    #[tokio::test]
+    async fn expired_completed_slot_is_not_overwritten_by_later_direct_reply() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("completed-ttl");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        let (_abort, signal) = AbortHandle::new();
+
+        let thread = ThreadKey::new("feishu", "oc_silent_ttl");
+        let target = LiveProgressTarget {
+            thread: thread.clone(),
+            external_message_id: None,
+            run_id: "run-silent-1".to_owned(),
+        };
+
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Completed,
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        // Simulate time advancing beyond the Completed reuse TTL (e.g., 60s later after a silent run).
+        {
+            let slot_arc = outbound.thread_slot(&thread);
+            let mut slot = slot_arc.lock().await;
+            let active = slot.active.as_mut().expect("completed slot retained");
+            active.last_update_at = Instant::now() - Duration::from_secs(60);
+        }
+
+        let receipt = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-later",
+                    thread,
+                    OutboundLevel::DirectReply,
+                    "Brand new reply much later",
+                ),
+                signal,
+            )
+            .await
+            .expect("deliver fresh message after completed slot TTL expired");
+
+        assert_eq!(
+            receipt.external_message_id.as_deref(),
+            Some("om_sent_2"),
+            "expired completed card (om_sent_1) must NOT be overwritten; expected fresh om_sent_2"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_permission_cardkit_errors_and_strict_cardkit_mode_do_not_latch_patch_fallback() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("cardkit-no-false-fallback");
+        let outbound_auto = build_outbound(base_url.clone(), tmp.path(), FeishuCardMode::Auto, 0);
+        let (_abort, signal) = AbortHandle::new();
+
+        let non_permission_errors = [
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "code": 300301, "msg": "invalid card schema" }),
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({ "code": 99991663, "msg": "invalid token" }),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "code": 99991400, "msg": "rate limit" }),
+            ),
+        ];
+
+        for (idx, (status, payload)) in non_permission_errors.into_iter().enumerate() {
+            *state.next_cardkit_create_error.lock().await = Some((status, payload));
+            let target = LiveProgressTarget {
+                thread: ThreadKey::new("feishu", format!("oc_no_fb_{idx}")),
+                external_message_id: None,
+                run_id: format!("run-no-fb-{idx}"),
+            };
+            let res = outbound_auto
+                .update_live_progress(
+                    &target,
+                    &RunProgressView {
+                        stage: RunProgressStage::Thinking,
+                        ..RunProgressView::default()
+                    },
+                    signal.clone(),
+                )
+                .await;
+            if status == StatusCode::UNAUTHORIZED {
+                // Single-shot bearer retry succeeds on 2nd attempt because mock only failed once;
+                // still must NOT latch PATCH fallback.
+                assert!(res.is_ok(), "single 401 should refresh token and succeed");
+            } else {
+                assert!(
+                    res.is_err(),
+                    "non-permission error {status} must not fall back to PATCH"
+                );
+            }
+            assert!(
+                !outbound_auto.should_use_patch_mode(),
+                "error {status} must NOT latch PATCH fallback"
+            );
+        }
+
+        // Strict CardKit mode must return error on HTTP 403 / 99991672 without falling back to PATCH.
+        let outbound_strict = build_outbound(base_url, tmp.path(), FeishuCardMode::CardKit, 0);
+        state
+            .cardkit_permission_denied
+            .store(true, Ordering::SeqCst);
+        let strict_target = LiveProgressTarget {
+            thread: ThreadKey::new("feishu", "oc_strict_ck"),
+            external_message_id: None,
+            run_id: "run-strict-ck".to_owned(),
+        };
+        let err = outbound_strict
+            .update_live_progress(
+                &strict_target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    ..RunProgressView::default()
+                },
+                signal,
+            )
+            .await
+            .expect_err("CardKit mode must return error on 403 instead of falling back to PATCH");
+        assert!(matches!(err, ChannelDeliveryError::Permanent { .. }));
+        assert!(!outbound_strict.should_use_patch_mode());
     }
 }
