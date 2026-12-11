@@ -1192,13 +1192,26 @@ fn extract_post_node(
                         .get("user_id")
                         .or_else(|| map.get("open_id"))
                         .and_then(Value::as_str)
-                        .map(str::trim);
-                    let is_bot = bot_open_id.is_some() && at_id == bot_open_id;
+                        .and_then(|s| non_empty_trimmed(Some(s)));
+                    let matched_mention = at_id.and_then(|id| {
+                        mentions
+                            .iter()
+                            .find(|mention| non_empty_trimmed(mention.key.as_deref()) == Some(id))
+                    });
+                    let resolved_open_id = matched_mention
+                        .and_then(|mention| mention.id.as_ref())
+                        .and_then(|ids| non_empty_trimmed(ids.open_id.as_deref()))
+                        .or(at_id);
+                    let is_bot = bot_open_id.is_some() && resolved_open_id == bot_open_id;
                     if !is_bot
                         && let Some(name) = map
                             .get("user_name")
                             .and_then(Value::as_str)
                             .and_then(|s| non_empty_trimmed(Some(s)))
+                            .or_else(|| {
+                                matched_mention
+                                    .and_then(|mention| non_empty_trimmed(mention.name.as_deref()))
+                            })
                     {
                         out_text.push('@');
                         out_text.push_str(name);
@@ -2554,5 +2567,136 @@ mod tests {
             panic!("expected standalone flushed image Prompt");
         };
         assert_eq!(attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn group_post_at_element_resolves_masked_placeholder_mentions_and_supports_stop_command()
+    {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state).await;
+        let tmp = TempTestDir::new("inbound-post-at");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_post_at_test".to_owned(),
+            app_secret: Some("sec_post_at_test".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        assert_eq!(
+            auth.bot_open_id().await.unwrap().as_deref(),
+            Some(BOT_OPEN_ID)
+        );
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        let mentions = json!([
+            { "key": "@_user_1", "id": { "open_id": BOT_OPEN_ID }, "name": "Pi Bot" },
+            { "key": "@_user_2", "id": { "open_id": "ou_carol" }, "name": "Carol" }
+        ]);
+
+        // 1. Group post with masked `@_user_1` for bot and `@_user_2` (omitted user_name) for Carol.
+        let post_prompt = make_message_event(
+            "ev_post_at_1",
+            "user",
+            "ou_bob",
+            "oc_grp",
+            "group",
+            "om_post_at_1",
+            None,
+            "post",
+            json!({
+                "title": "",
+                "content": [[
+                    { "tag": "at", "user_id": "@_user_1", "user_name": "Pi Bot" },
+                    { "tag": "text", "text": " ask " },
+                    { "tag": "at", "user_id": "@_user_2" },
+                    { "tag": "text", "text": " to check logs" }
+                ]]
+            }),
+            mentions.clone(),
+        );
+        assert_eq!(
+            router
+                .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &post_prompt, &runtime)
+                .await
+                .code,
+            200
+        );
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert!(
+            matches!(
+                &batch[0].kind,
+                InboundKind::Prompt { text, .. } if text == "ask @Carol to check logs"
+            ),
+            "expected bot at-mention stripped and non-bot name resolved from mentions, got {:?}",
+            batch[0].kind
+        );
+
+        // 2. Group post `@Bot /stop` maps to ControlAction::Interrupt.
+        let post_stop = make_message_event(
+            "ev_post_at_stop",
+            "user",
+            "ou_bob",
+            "oc_grp",
+            "group",
+            "om_post_at_2",
+            Some("om_post_at_1"),
+            "post",
+            json!({
+                "content": [[
+                    { "tag": "at", "user_id": "@_user_1", "user_name": "Pi Bot" },
+                    { "tag": "text", "text": " /stop" }
+                ]]
+            }),
+            mentions.clone(),
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &post_stop, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::Control {
+                action: ControlAction::Interrupt
+            }
+        );
+
+        // 3. Group post `@Bot /adopt sess-99` maps to ControlAction::AdoptSession.
+        let post_adopt = make_message_event(
+            "ev_post_at_adopt",
+            "user",
+            "ou_bob",
+            "oc_grp",
+            "group",
+            "om_post_at_3",
+            Some("om_post_at_1"),
+            "post",
+            json!({
+                "content": [[
+                    { "tag": "at", "user_id": "@_user_1", "user_name": "Pi Bot" },
+                    { "tag": "text", "text": " /adopt sess-99" }
+                ]]
+            }),
+            mentions,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &post_adopt, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::Control {
+                action: ControlAction::AdoptSession {
+                    session_id: "sess-99".to_owned()
+                }
+            }
+        );
     }
 }

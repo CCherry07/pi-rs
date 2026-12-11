@@ -30,7 +30,9 @@ pub(crate) const MAX_OUTBOUND_FILE_BYTES: u64 = 30 * 1024 * 1024;
 const MAX_CONCURRENT_RESOURCE_DOWNLOADS: usize = 4;
 const MAX_ERROR_BODY_READ_BYTES: usize = 64 * 1024;
 const MAX_JSON_ERROR_ENVELOPE_BYTES: usize = 8 * 1024;
-const MAX_SEGMENT_CHARS: usize = 120;
+const MAX_MESSAGE_ID_BYTES: usize = 120;
+const MAX_FILENAME_BYTES: usize = 180;
+const MAX_PRESERVED_EXT_BYTES: usize = 24;
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -753,12 +755,11 @@ fn resolve_mime_and_ext(
     file_name: Option<&str>,
     bytes: &[u8],
 ) -> (Option<String>, Option<&'static str>) {
-    if let Some((sniffed_mime, sniffed_ext)) = sniff_image_magic(bytes) {
-        return (Some(sniffed_mime.to_owned()), Some(sniffed_ext));
-    }
-
     match kind {
         InboundResourceKind::Image => {
+            if let Some((sniffed_mime, sniffed_ext)) = sniff_image_magic(bytes) {
+                return (Some(sniffed_mime.to_owned()), Some(sniffed_ext));
+            }
             if let Some(mime) = header_mime
                 && mime.starts_with("image/")
             {
@@ -770,6 +771,14 @@ fn resolve_mime_and_ext(
             (Some("image/png".to_owned()), Some("png"))
         }
         InboundResourceKind::File => {
+            let allow_image_sniff = match header_mime {
+                None | Some("application/octet-stream") => true,
+                Some(mime) => mime.starts_with("image/"),
+            };
+            if allow_image_sniff && let Some((sniffed_mime, sniffed_ext)) = sniff_image_magic(bytes)
+            {
+                return (Some(sniffed_mime.to_owned()), Some(sniffed_ext));
+            }
             if let Some(mime) = header_mime
                 && mime != "application/octet-stream"
             {
@@ -801,10 +810,25 @@ fn sniff_image_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return Some(("image/webp", "webp"));
     }
-    if bytes.starts_with(b"BM") && bytes.len() >= 6 {
+    if is_valid_bmp(bytes) {
         return Some(("image/bmp", "bmp"));
     }
     None
+}
+
+fn is_valid_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+        return false;
+    }
+    let declared_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+    if declared_size != bytes.len() {
+        return false;
+    }
+    if bytes[6..10] != [0, 0, 0, 0] {
+        return false;
+    }
+    let dib_header_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    matches!(dib_header_size, 12 | 40 | 52 | 56 | 108 | 124)
 }
 
 fn ext_for_mime(mime: &str) -> Option<&'static str> {
@@ -883,9 +907,9 @@ fn ensure_extension_if_missing(
 /// Sanitizes an untrusted Feishu `message_id` into a guaranteed single normal path segment.
 pub(crate) fn sanitize_message_id_segment(raw: &str) -> String {
     let trimmed = raw.trim();
-    let mut cleaned = String::with_capacity(trimmed.len().min(MAX_SEGMENT_CHARS));
+    let mut cleaned = String::with_capacity(trimmed.len().min(MAX_MESSAGE_ID_BYTES));
     for ch in trimmed.chars() {
-        if cleaned.len() >= MAX_SEGMENT_CHARS {
+        if cleaned.len() >= MAX_MESSAGE_ID_BYTES {
             break;
         }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
@@ -923,7 +947,7 @@ pub(crate) fn sanitize_filename_segment(raw: &str, fallback: &str) -> String {
         .rfind(|part| !part.trim().is_empty() && *part != "." && *part != "..")
         .unwrap_or("");
 
-    let mut cleaned = String::with_capacity(last_part.len().min(MAX_SEGMENT_CHARS));
+    let mut cleaned = String::with_capacity(last_part.len().min(MAX_FILENAME_BYTES));
     for ch in last_part.chars() {
         if ch == '\0' || ch == '/' || ch == '\\' || ch == ':' || ch == '"' || ch.is_control() {
             cleaned.push('_');
@@ -935,26 +959,49 @@ pub(crate) fn sanitize_filename_segment(raw: &str, fallback: &str) -> String {
         cleaned = cleaned.replace("..", "_");
     }
     let mut cleaned = cleaned.trim_start_matches('.').trim().to_owned();
-    if cleaned.chars().count() > MAX_SEGMENT_CHARS {
-        cleaned = truncate_preserving_ext(&cleaned, MAX_SEGMENT_CHARS);
+    if cleaned.len() > MAX_FILENAME_BYTES {
+        cleaned = truncate_preserving_ext(&cleaned, MAX_FILENAME_BYTES);
     }
 
     assert_single_normal_segment(&cleaned, fallback)
 }
 
-fn truncate_preserving_ext(name: &str, max_chars: usize) -> String {
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn truncate_preserving_ext(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_owned();
+    }
     if let Some((stem, ext)) = name.rsplit_once('.')
         && !stem.is_empty()
         && !ext.is_empty()
-        && ext.chars().count() <= 12
+        && ext.len() <= MAX_PRESERVED_EXT_BYTES
     {
-        let keep_stem = max_chars.saturating_sub(ext.chars().count() + 1);
-        if keep_stem > 0 {
-            let truncated_stem: String = stem.chars().take(keep_stem).collect();
-            return format!("{truncated_stem}.{ext}");
+        let keep_stem_bytes = max_bytes.saturating_sub(ext.len() + 1);
+        if keep_stem_bytes > 0 {
+            let truncated_stem = truncate_utf8_bytes(stem, keep_stem_bytes)
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            if !truncated_stem.is_empty() {
+                return format!("{truncated_stem}.{ext}");
+            }
         }
     }
-    name.chars().take(max_chars).collect()
+    truncate_utf8_bytes(name, max_bytes)
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned()
 }
 
 fn assert_single_normal_segment(candidate: &str, fallback: &str) -> String {
@@ -1332,6 +1379,52 @@ mod tests {
                                         HeaderValue::from_static("text/plain"),
                                     )],
                                     Bytes::from_static(b"hello attachment file"),
+                                )
+                                    .into_response()
+                            }
+                            "file_bm25_plain" => {
+                                assert_eq!(rtype, "file");
+                                (
+                                    StatusCode::OK,
+                                    [(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                                    )],
+                                    Bytes::from_static(
+                                        b"BM25 ranking algorithm scores documents by term frequency and inverse document frequency.",
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                            "file_bm25_octet" => {
+                                assert_eq!(rtype, "file");
+                                (
+                                    StatusCode::OK,
+                                    [(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("application/octet-stream"),
+                                    )],
+                                    Bytes::from_static(
+                                        b"BM25 ranking algorithm scores documents by term frequency and inverse document frequency.",
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                            "file_valid_bmp" => {
+                                assert_eq!(rtype, "file");
+                                let mut bmp = vec![0u8; 58];
+                                bmp[0] = b'B';
+                                bmp[1] = b'M';
+                                bmp[2..6].copy_from_slice(&(58u32).to_le_bytes());
+                                bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
+                                bmp[14..18].copy_from_slice(&(40u32).to_le_bytes());
+                                (
+                                    StatusCode::OK,
+                                    [(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("application/octet-stream"),
+                                    )],
+                                    Bytes::from(bmp),
                                 )
                                     .into_response()
                             }
@@ -1807,5 +1900,110 @@ mod tests {
             missing_err,
             ChannelDeliveryError::Permanent { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn bm_prefixed_file_is_not_misclassified_as_bmp_and_long_cjk_filename_persists_under_name_max()
+     {
+        let state = MockAttachmentServerState::default();
+        let base_url = spawn_mock_attachment_server(state).await;
+        let tmp = TempTestDir::new("attachments-regressions");
+        let root_dir = tmp.path().join("feishu");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: TEST_APP_ID.to_owned(),
+            app_secret: Some(TEST_APP_SECRET.to_owned()),
+            attachment_dir: Some(root_dir.clone()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).expect("build auth client");
+        let store = FeishuAttachmentStore::from_options(&options);
+
+        // 1. Files starting with "BM25 ranking..." must NOT be misclassified as image/bmp,
+        //    even under application/octet-stream, while a genuine BMP file still detects image/bmp.
+        let long_cjk_name = format!("{}.pdf", "需求".repeat(50)); // 100 CJK chars (300 UTF-8 bytes) + ".pdf" = 304 bytes
+        assert!(long_cjk_name.len() > 255);
+
+        let specs = vec![
+            InboundResourceSpec {
+                kind: InboundResourceKind::File,
+                file_key: "file_bm25_plain".to_owned(),
+                file_name: Some("bm25_notes.txt".to_owned()),
+            },
+            InboundResourceSpec {
+                kind: InboundResourceKind::File,
+                file_key: "file_bm25_octet".to_owned(),
+                file_name: Some("bm25_raw".to_owned()),
+            },
+            InboundResourceSpec {
+                kind: InboundResourceKind::File,
+                file_key: "file_valid_bmp".to_owned(),
+                file_name: Some("diagram.bin".to_owned()),
+            },
+            InboundResourceSpec {
+                kind: InboundResourceKind::File,
+                file_key: "file_ok_1".to_owned(),
+                file_name: Some(long_cjk_name),
+            },
+        ];
+
+        let batch = store
+            .download_message_resources(&auth, "om_regression_1", &specs)
+            .await;
+        assert!(
+            batch.notes.is_empty(),
+            "expected all 4 attachments to persist cleanly without ENAMETOOLONG or errors, notes: {:?}",
+            batch.notes
+        );
+        assert_eq!(batch.attachments.len(), 4);
+
+        // BM25 text/plain stays text/plain.
+        assert_eq!(
+            batch.attachments[0].mime_type.as_deref(),
+            Some("text/plain")
+        );
+        // BM25 application/octet-stream without extension stays application/octet-stream (NOT image/bmp).
+        assert_eq!(
+            batch.attachments[1].mime_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        // Genuine BMP header under application/octet-stream still sniffs image/bmp.
+        assert_eq!(batch.attachments[2].mime_type.as_deref(), Some("image/bmp"));
+        // 100-char CJK filename is capped by UTF-8 byte length (<= 180 bytes), preserves .pdf, and exists on disk.
+        let cjk_att = &batch.attachments[3];
+        assert!(
+            cjk_att.name.len() <= 180,
+            "sanitized CJK filename must be <= 180 UTF-8 bytes, got {} bytes ({})",
+            cjk_att.name.len(),
+            cjk_att.name
+        );
+        assert!(
+            cjk_att.name.ends_with(".pdf"),
+            "truncated CJK filename must preserve .pdf extension: {}",
+            cjk_att.name
+        );
+        assert_eq!(
+            fs::read(&cjk_att.uri_or_data).expect("read persisted long CJK attachment"),
+            b"hello attachment file"
+        );
+
+        // Explicit non-image header MIME on a File resource is respected even if bytes match image magic.
+        assert_eq!(
+            resolve_mime_and_ext(
+                InboundResourceKind::File,
+                Some("text/plain"),
+                Some("dump.txt"),
+                PNG_BYTES
+            )
+            .0
+            .as_deref(),
+            Some("text/plain")
+        );
+
+        // Extensionless 100-char CJK filename is also bounded to <= 180 UTF-8 bytes at a valid char boundary.
+        let bare_cjk = sanitize_filename_segment(&"文档".repeat(50), "fallback");
+        assert!(bare_cjk.len() <= MAX_FILENAME_BYTES);
+        assert!(!bare_cjk.is_empty());
     }
 }
