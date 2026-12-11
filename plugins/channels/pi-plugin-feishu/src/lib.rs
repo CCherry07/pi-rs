@@ -3,7 +3,9 @@
 
 //! Pure-Rust native Feishu / Lark channel plugin for `pi-daemon`.
 
+pub(crate) mod attachments;
 pub(crate) mod auth;
+pub(crate) mod inbound;
 pub(crate) mod ws_client;
 pub(crate) mod ws_proto;
 

@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pi_plugin::channel::ChannelDeliveryError;
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::{Value, json};
@@ -38,6 +39,7 @@ pub(crate) enum FeishuApiError {
     Http {
         status: Option<u16>,
         message: String,
+        retry_after_ms: Option<u64>,
     },
     #[error("feishu API error (code {code}, status {http_status}): {msg}")]
     Api {
@@ -87,8 +89,28 @@ impl FeishuApiError {
 
     pub(crate) fn retry_after_ms(&self) -> Option<u64> {
         match self {
-            Self::Api { retry_after_ms, .. } => *retry_after_ms,
+            Self::Api { retry_after_ms, .. } | Self::Http { retry_after_ms, .. } => *retry_after_ms,
             _ => None,
+        }
+    }
+
+    pub(crate) fn to_delivery_error(&self) -> ChannelDeliveryError {
+        match self {
+            Self::Aborted => ChannelDeliveryError::Aborted,
+            err if err.is_rate_limited() => {
+                ChannelDeliveryError::retryable(err.to_string(), err.retry_after_ms())
+            }
+            Self::Http {
+                status: None | Some(408) | Some(500..=599),
+                retry_after_ms,
+                ..
+            } => ChannelDeliveryError::retryable(self.to_string(), *retry_after_ms),
+            Self::Api {
+                http_status: 408 | 500..=599,
+                retry_after_ms,
+                ..
+            } => ChannelDeliveryError::retryable(self.to_string(), *retry_after_ms),
+            _ => ChannelDeliveryError::permanent(self.to_string()),
         }
     }
 
@@ -178,6 +200,7 @@ impl FeishuAuthClient {
         let http = builder.build().map_err(|error| FeishuApiError::Http {
             status: None,
             message: format!("failed to build Feishu HTTP client: {error}"),
+            retry_after_ms: None,
         })?;
 
         Ok(Self {
@@ -245,6 +268,7 @@ impl FeishuAuthClient {
         FeishuApiError::Http {
             status: error.status().map(|s| s.as_u16()),
             message: self.redact_text(&error.to_string(), token),
+            retry_after_ms: None,
         }
     }
 
@@ -265,6 +289,7 @@ impl FeishuAuthClient {
                     return Err(FeishuApiError::Http {
                         status: Some(status.as_u16()),
                         message: preview,
+                        retry_after_ms,
                     });
                 }
                 return Err(FeishuApiError::Decode(self.redact_text(
