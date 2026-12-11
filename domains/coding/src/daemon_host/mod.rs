@@ -22,16 +22,17 @@ use pi_core::{
 use pi_daemon::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, ChannelThreadContextTool, DaemonError,
     DaemonStore, DueTimerJob, DueTimerSource, DurableInbox, DurableOutbox, FinalizeRunOutcome,
-    GlobalTimerTicker, InboxClaim, NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, OutboxTarget,
-    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
-    RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, UnattendedPolicy,
-    apply_chain_depth_to_environment, effective_chain_depth_for_claim,
-    resume_prompt_for_approval_resolution,
+    GlobalTimerTicker, InboxClaim, NOTIFICATION_LEDGER_WINDOW_MS, OutboxEnqueueRequest,
+    OutboxSendTool, OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig,
+    PermissionRuleSet, RulePersister, RunOutboxContext, TIMER_CHANNEL_ID, TaskCheckpoint,
+    TimerRunOutcome, UnattendedPolicy, apply_chain_depth_to_environment,
+    effective_chain_depth_for_claim, resume_prompt_for_approval_resolution,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
 use pi_plugin::channel::{
-    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
+    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind,
+    OutboundLevel, ThreadKey,
 };
 use pi_plugin::{
     AgentEndEvent, AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError,
@@ -881,6 +882,7 @@ pub struct CodingDaemonSessionRunner {
     outbox: DurableOutbox,
     approvals: ApprovalService,
     worktrees: ManagedWorktreeService,
+    budget_service: Arc<pi_plugin_budget::BudgetService>,
     owner_manager: MultiSessionManager,
     idle_ttl: Duration,
     timer_ticker: Option<GlobalTimerTicker>,
@@ -943,17 +945,34 @@ impl CodingDaemonSessionRunner {
         owner_config.workspace_preset = None;
         owner_config.additional_dirs.clear();
 
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+        let outbox_for_budget = outbox.clone();
+        let budget_service = pi_plugin_budget::BudgetService::from_agent_dir(&config.agent_dir)
+            .with_alert_sink(Arc::new(move |alert: pi_plugin_budget::BudgetAlert| {
+                let now_ms = pi_utils::time::unix_timestamp_ms();
+                let mut req = OutboxEnqueueRequest::to_default_owner(
+                    OutboundLevel::Digest,
+                    alert.owner_message,
+                );
+                req.topic_key = Some(format!(
+                    "budget:{}:{}",
+                    alert.scope_key,
+                    alert.kind.as_str()
+                ));
+                let _ = outbox_for_budget.enqueue(req, now_ms);
+            }));
+
         let owner_manager = build_manager(
             owner_config.clone(),
             project_trust.clone(),
             settings.clone(),
+            Arc::clone(&budget_service),
             None,
             None,
         );
 
-        let pairing = PairingService::new(store.clone());
-        let inbox = DurableInbox::new(store.clone(), pairing.clone());
-        let outbox = DurableOutbox::new(store.clone(), pairing.clone());
         let approvals = ApprovalService::new(store.clone(), outbox.clone()).with_rule_persister(
             build_rule_persister(settings.clone(), Arc::clone(&initial_permission_config)),
         );
@@ -974,6 +993,7 @@ impl CodingDaemonSessionRunner {
             outbox,
             approvals,
             worktrees,
+            budget_service,
             owner_manager,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
             timer_ticker: None,
@@ -1093,6 +1113,7 @@ impl CodingDaemonSessionRunner {
             self.owner_config.clone(),
             self.project_trust.clone(),
             self.settings.clone(),
+            Arc::clone(&self.budget_service),
             self.js_plugin_host.clone(),
             self.mcp_oauth_host.clone(),
         );
@@ -2047,11 +2068,14 @@ fn build_manager(
     config: Config,
     project_trust: ProjectTrustService,
     settings: SettingsManager,
+    budget_service: Arc<pi_plugin_budget::BudgetService>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
 ) -> MultiSessionManager {
     let mut factory = ProductSessionFactory::new(config, project_trust, settings)
         .with_daemon_native_only(true)
+        .with_budget_service(budget_service)
+        .with_budget_origin_override("daemon")
         .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
     if let Some(host) = js_plugin_host {
         factory = factory.with_js_plugin_host(host);

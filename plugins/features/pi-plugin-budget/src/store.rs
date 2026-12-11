@@ -120,10 +120,24 @@ impl BudgetStore for FailingBudgetStore {
     fn breakdown(&self, _: i64, _: i64) -> Result<Vec<ProviderOriginBreakdown>, String> {
         Err(self.reason.clone())
     }
-    fn try_fire_alert_latch(&self, _: &str, _: i64, _: AlertKind, _: i64, _: f64) -> Result<bool, String> {
+    fn try_fire_alert_latch(
+        &self,
+        _: &str,
+        _: i64,
+        _: AlertKind,
+        _: i64,
+        _: f64,
+    ) -> Result<bool, String> {
         Err(self.reason.clone())
     }
-    fn clear_alert_latches_below(&self, _: &str, _: i64, _: AlertKind, _: f64, _: f64) -> Result<(), String> {
+    fn clear_alert_latches_below(
+        &self,
+        _: &str,
+        _: i64,
+        _: AlertKind,
+        _: f64,
+        _: f64,
+    ) -> Result<(), String> {
         Err(self.reason.clone())
     }
 }
@@ -218,7 +232,11 @@ impl BudgetStore for InMemoryBudgetStore {
             .filter(|e| e.timestamp_ms >= start_ms && e.timestamp_ms < end_exclusive_ms)
         {
             let entry = map
-                .entry((ev.provider_id.clone(), ev.origin.clone(), ev.is_subscription))
+                .entry((
+                    ev.provider_id.clone(),
+                    ev.origin.clone(),
+                    ev.is_subscription,
+                ))
                 .or_insert((0, 0.0));
             entry.0 += 1;
             entry.1 += ev.cost_usd;
@@ -363,22 +381,13 @@ impl SqliteBudgetStore {
                 .mode(0o600)
                 .open(&path);
         }
-        let conn = rusqlite::Connection::open(&path).map_err(|err| {
-            format!(
-                "failed to open budget ledger {}: {err}",
-                path.display()
-            )
-        })?;
+        let conn = rusqlite::Connection::open(&path)
+            .map_err(|err| format!("failed to open budget ledger {}: {err}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
-                |err| {
-                    format!(
-                        "failed to secure permissions on {}: {err}",
-                        path.display()
-                    )
-                },
+                |err| format!("failed to secure permissions on {}: {err}", path.display()),
             )?;
         }
         conn.busy_timeout(std::time::Duration::from_millis(5_000))
@@ -696,12 +705,7 @@ mod sqlite_tests {
             handles.push(std::thread::spawn(move || {
                 for step in 0..25_i64 {
                     store
-                        .record_spend(&sample_event(
-                            1_000 + step,
-                            "openai",
-                            false,
-                            0.10,
-                        ))
+                        .record_spend(&sample_event(1_000 + step, "openai", false, 0.10))
                         .unwrap();
                 }
             }));

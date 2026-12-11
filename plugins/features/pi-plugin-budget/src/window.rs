@@ -51,12 +51,21 @@ pub fn resolve_rule_cycle(
     now_ms: i64,
 ) -> Result<ResolvedCycle, String> {
     match (parse_date_only(&rule.start), parse_date_only(&rule.end)) {
-        (Some(start_date), Some(end_date)) => {
-            resolve_date_only_cycle(start_date, end_date, rule.auto_renew, rule.window.as_ref(), tz, now_ms)
-        }
-        (None, None) => {
-            resolve_timestamp_cycle(&rule.start, &rule.end, rule.auto_renew, rule.window.as_ref(), now_ms)
-        }
+        (Some(start_date), Some(end_date)) => resolve_date_only_cycle(
+            start_date,
+            end_date,
+            rule.auto_renew,
+            rule.window.as_ref(),
+            tz,
+            now_ms,
+        ),
+        (None, None) => resolve_timestamp_cycle(
+            &rule.start,
+            &rule.end,
+            rule.auto_renew,
+            rule.window.as_ref(),
+            now_ms,
+        ),
         _ => Err(format!(
             "start ('{}') and end ('{}') must both be YYYY-MM-DD dates or both be RFC3339 timestamps",
             rule.start, rule.end
@@ -262,7 +271,10 @@ fn resolve_timestamp_cycle(
     let span_ms = end_excl_ms - start_ms;
     let k = (now_ms - start_ms) / span_ms;
     let cycle_start_ms = start_ms
-        .checked_add(k.checked_mul(span_ms).ok_or("timestamp rollover overflow")?)
+        .checked_add(
+            k.checked_mul(span_ms)
+                .ok_or("timestamp rollover overflow")?,
+        )
         .ok_or("timestamp rollover overflow")?;
     let cycle_end_excl_ms = cycle_start_ms
         .checked_add(span_ms)

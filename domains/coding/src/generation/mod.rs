@@ -73,6 +73,8 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
+    budget_service: Arc<pi_plugin_budget::BudgetService>,
+    budget_origin_override: Option<String>,
     daemon_native_only: bool,
     js_fallback_warned: Arc<AtomicBool>,
     #[cfg(feature = "ratatui")]
@@ -86,6 +88,7 @@ impl ProductSessionFactory {
         settings: SettingsManager,
     ) -> Self {
         let mcp_auth = crate::mcp_client_auth(&config.agent_dir);
+        let budget_service = pi_plugin_budget::BudgetService::from_agent_dir(&config.agent_dir);
         Self {
             config,
             project_trust,
@@ -102,6 +105,8 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
+            budget_service,
+            budget_origin_override: None,
             daemon_native_only: false,
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "ratatui")]
@@ -150,6 +155,16 @@ impl ProductSessionFactory {
 
     pub fn with_plugin_ui_bridge(mut self, bridge: Arc<dyn PluginUiBridge>) -> Self {
         self.plugin_ui_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_budget_service(mut self, service: Arc<pi_plugin_budget::BudgetService>) -> Self {
+        self.budget_service = service;
+        self
+    }
+
+    pub fn with_budget_origin_override(mut self, origin: impl Into<String>) -> Self {
+        self.budget_origin_override = Some(origin.into());
         self
     }
 
@@ -417,6 +432,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
             mcp: mcp_phase.plugin.as_ref(),
             memory: memory.as_ref(),
             subagents: &self.subagents,
+            budget_service: Some(&self.budget_service),
+            budget_origin_override: self.budget_origin_override.as_deref(),
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 

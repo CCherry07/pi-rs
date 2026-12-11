@@ -96,10 +96,9 @@ impl SubscriptionClassifier for AgentDirSubscriptionClassifier {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.fingerprint != Some(fp) {
-            if let Ok(parsed) =
-                serde_json::from_slice::<std::collections::BTreeMap<String, MinimalAuthEntry>>(
-                    &bytes,
-                )
+            if let Ok(parsed) = serde_json::from_slice::<
+                std::collections::BTreeMap<String, MinimalAuthEntry>,
+            >(&bytes)
             {
                 guard.oauth_providers = parsed
                     .into_iter()

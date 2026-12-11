@@ -115,13 +115,17 @@ impl Plugin for BudgetPlugin {
         let req = check_request_from_models(&context.models);
         match self.service.check_pre_flight(&req) {
             Ok(Some(stale_warn)) => {
-                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                let _ = context
+                    .ui
+                    .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
                 Ok(InputPatch::Continue)
             }
             Ok(None) => Ok(InputPatch::Continue),
             Err(rejection) => {
                 if let Some(stale_warn) = rejection.stale_config_warning {
-                    let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                    let _ = context
+                        .ui
+                        .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
                 }
                 let _ = context
                     .ui
@@ -140,12 +144,16 @@ impl Plugin for BudgetPlugin {
         let req = check_request_from_models(&context.models);
         match self.service.check_pre_flight(&req) {
             Ok(Some(stale_warn)) => {
-                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                let _ = context
+                    .ui
+                    .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
             }
             Ok(None) => {}
             Err(rejection) => {
                 if let Some(stale_warn) = rejection.stale_config_warning {
-                    let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                    let _ = context
+                        .ui
+                        .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
                 }
                 self.aborted_runs
                     .lock()
@@ -382,7 +390,9 @@ fn active_provider_from_models(models: &pi_plugin::ModelsContext) -> Option<Stri
         .map(|sel| sel.provider.to_string())
 }
 
-fn check_request_from_models(models: &pi_plugin::ModelsContext) -> crate::service::BudgetCheckRequest {
+fn check_request_from_models(
+    models: &pi_plugin::ModelsContext,
+) -> crate::service::BudgetCheckRequest {
     if let Ok(Some(spec)) = models.current() {
         return crate::service::BudgetCheckRequest {
             provider_id: spec.provider.to_string(),
@@ -504,9 +514,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tui_input_blocks_prompts_at_100_percent_but_allows_slash_commands_and_shell_shorthand() {
+    async fn tui_input_blocks_prompts_at_100_percent_but_allows_slash_commands_and_shell_shorthand()
+    {
         let service = make_service(30.0, 30.50);
-        let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ok after unlock".into())]);
+        let scripted =
+            ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ok after unlock".into())]);
         let provider_probe = scripted.provider();
         let bridge = Arc::new(RecordingBridge::default());
         let access = Arc::new(
@@ -535,12 +547,9 @@ mod tests {
         assert!(matches!(blocked, PromptOutcome::Handled));
         assert!(provider_probe.requests().is_empty());
         assert!(
-            bridge
-                .notices
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(lvl, msg)| *lvl == NoticeLevel::Error && msg.contains("Budget limit reached"))
+            bridge.notices.lock().unwrap().iter().any(
+                |(lvl, msg)| *lvl == NoticeLevel::Error && msg.contains("Budget limit reached")
+            )
         );
 
         // 1b. Both `/budget window 90` and `!git status` pass through `input` (`InputPatch::Continue`) even while blocked.
@@ -571,7 +580,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_start_aborts_before_provider_stream_and_message_end_patches_exact_budget_reason() {
+    async fn turn_start_aborts_before_provider_stream_and_message_end_patches_exact_budget_reason()
+    {
         let service = make_service(30.0, 30.00);
         let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("unreachable".into())]);
         let provider_probe = scripted.provider();
@@ -621,7 +631,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_turn_tool_loop_stops_at_turn_end_after_crossing_limit_without_dangling_tool_call() {
+    async fn multi_turn_tool_loop_stops_at_turn_end_after_crossing_limit_without_dangling_tool_call()
+     {
         let service = make_service(30.0, 0.0);
         let expensive_tool_turn = ScriptedTurn::Events(vec![
             StreamEvent::Start {
@@ -812,16 +823,14 @@ mod tests {
                 .plugin_context(access)
                 .build()
                 .unwrap();
-            let _session =
-                AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
-                    .await
-                    .unwrap();
+            let _session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+                .await
+                .unwrap();
             let statuses = bridge.statuses.lock().unwrap();
             if expect_status {
                 assert!(
-                    statuses
-                        .iter()
-                        .any(|(k, v)| k == "budget" && v.as_deref().is_some_and(|s| s.contains("$12.0/$30")))
+                    statuses.iter().any(|(k, v)| k == "budget"
+                        && v.as_deref().is_some_and(|s| s.contains("$12.0/$30")))
                 );
             } else {
                 assert!(

@@ -81,11 +81,7 @@ impl BudgetCommand {
             match args[i] {
                 "--from" => {
                     i += 1;
-                    from = Some(
-                        args.get(i)
-                            .ok_or("missing value after --from")?
-                            .to_string(),
-                    );
+                    from = Some(args.get(i).ok_or("missing value after --from")?.to_string());
                 }
                 "--to" => {
                     i += 1;

@@ -121,6 +121,8 @@ pub(super) struct GenerationComponents<'a> {
     pub mcp: Option<&'a Arc<dyn Plugin>>,
     pub memory: Option<&'a Arc<HermesMemoryPlugin>>,
     pub subagents: &'a SubagentRuntime,
+    pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
+    pub budget_origin_override: Option<&'a str>,
 }
 
 pub(super) struct RuntimeBuildInput<'a> {
@@ -442,6 +444,23 @@ impl GenerationComponents<'_> {
             let inner = inner.with_tui_overlay_launcher(tui_overlay_launcher.clone());
             self.native.apply_runtime(inner)
         });
+        if let Some(budget_service) = self.budget_service
+            && !self
+                .native
+                .descriptors()
+                .iter()
+                .any(|descriptor| descriptor.id == pi_plugin_budget::BUDGET_PLUGIN_ID)
+        {
+            let service = Arc::clone(budget_service);
+            let origin_override = self.budget_origin_override.map(str::to_owned);
+            builder = builder.plugin_factory(move || {
+                let plugin = pi_plugin_budget::BudgetPlugin::new(Arc::clone(&service));
+                match &origin_override {
+                    Some(origin) => plugin.with_origin_override(origin.clone()),
+                    None => plugin,
+                }
+            });
+        }
         if let Some(plugin) = self.mcp {
             let plugin = Arc::clone(plugin);
             builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));

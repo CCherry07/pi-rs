@@ -58,8 +58,8 @@ impl WindowDuration {
             DurationUnit::Hours => 3_600_000,
             DurationUnit::Days => 86_400_000,
         };
-        let amount_i64 = i64::try_from(amount)
-            .map_err(|_| format!("window duration '{raw}' is too large"))?;
+        let amount_i64 =
+            i64::try_from(amount).map_err(|_| format!("window duration '{raw}' is too large"))?;
         if amount_i64.checked_mul(unit_ms).is_none() {
             return Err(format!("window duration '{raw}' overflows milliseconds"));
         }
@@ -603,7 +603,8 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
-    fn file_config_store_startup_malformed_fails_closed_while_midsession_corruption_retains_last_valid() {
+    fn file_config_store_startup_malformed_fails_closed_while_midsession_corruption_retains_last_valid()
+     {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.json");
 

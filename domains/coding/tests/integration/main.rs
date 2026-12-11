@@ -16,6 +16,7 @@ fn optional_json_value(raw: Option<&Arc<RawValue>>) -> Option<Value> {
     raw.map(|value| json_value(value))
 }
 
+mod budget_gate;
 mod codemode;
 mod codemode_models;
 mod daemon_sessions;

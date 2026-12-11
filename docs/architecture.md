@@ -559,6 +559,8 @@ plugins/features/pi-plugin-{prompts,skills}
                                 generation-local prompt-template and skill discovery/inline injection
 plugins/features/pi-plugin-subagents
                                 profiled delegation and bounded recursive child-session policy
+plugins/features/pi-plugin-budget
+                                human-centered spend budget gate (`budget.json`, SQLite WAL `budget.db`, `/budget`)
 crates/pi-tool-support           shared path validation, argument, and truncation helpers
 e2e/                            in-process runtime acceptance and frontend example resources
 domains/coding/src/host/trust   product trust policy, resource gating, and persistence
@@ -4992,7 +4994,25 @@ from first-class Rust Ratatui TUI plugins:
   `SessionContext::context_budget()`, `git` working-tree status, `queue` via
   `SessionContext::pending_messages()`, `subagents`, `tps` throughput history), optional
   `TuiEditorHint`, and a live-preview `/starline` settings overlay; JS `ExtensionSurface` custom
-  footers still take precedence when a legacy JS footer extension is active.
+  footers still take precedence when a legacy JS footer extension is active. Native Rust plugins
+  also project keyed footer status pills into `ExtensionSurface` via `UiNotification::Status { key,
+  text }` without domain-specific coupling in `apps/pi-cli`.
+- **Self-contained spend budget gate (`plugins/features/pi-plugin-budget`):** Protects paid API
+  allowances across interactive sessions, subagents, compactions, and unattended daemon wakes using
+  only existing ABI 45 `Plugin` hooks (`input`, `turn_start` + `session.abort()`, `turn_end` +
+  `continue_run: Some(false)`, `message_end`, `session_start`, `session_before_compact` /
+  `session_compact`, `session_before_tree` / `session_tree`) and `/budget`, with zero changes to
+  `pi-plugin` ABI or `pi-settings`. Configuration lives in `<agent_dir>/budget.json` (`0600` on
+  Unix, content-hash hot-reloaded across processes, explicit `[start, end]` cycles with calendar-month
+  anchor-preserving `autoRenew` plus optional sliding pacing windows) and durable accounting lives in
+  `<agent_dir>/budget.db` (`0600`, SQLite WAL, `BEGIN IMMEDIATE`). OAuth/flat-rate subscription
+  providers (`github-copilot`, `openai-codex`, `kimi-coding`, `anthropic-oauth`, and dynamic
+  `"type": "oauth"` entries in `<agent_dir>/auth.json`) are excluded from `global` pools unless
+  explicitly configured under `providers.<id>`. `ProductSessionFactory` shares one lazy
+  `BudgetService::from_agent_dir` across parent and isolated subagent sessions (skipping built-in
+  registration if loaded as a native `cdylib`), while `CodingDaemonSessionRunner` attaches a
+  deduplicated `OutboundLevel::Digest` owner alert sink on `DurableOutbox` and tags daemon ledger
+  events with `origin = "daemon"`.
 - **JavaScript Presentation IR middleware bridge (`UiSurfaceSnapshot` / `UiSurfaceFrame`):**
   JS extensions can register declarative presenters via `pi.registerToolPresenter({ matches, present })`,
   `pi.registerMessagePresenter({ matches, present })`, or an inline `present` callback on

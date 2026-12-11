@@ -7,11 +7,11 @@ use pi_core::{ModelCost, Usage};
 
 use crate::clock::Clock;
 use crate::config::{BudgetConfig, BudgetConfigStore, BudgetRule, ConfigLoadState, UnpricedPolicy};
-use crate::store::{
-    AlertKind, BudgetStore, CalibrationEntry, ProviderOriginBreakdown, SpendEvent,
-};
+use crate::store::{AlertKind, BudgetStore, CalibrationEntry, ProviderOriginBreakdown, SpendEvent};
 use crate::subscription::SubscriptionClassifier;
-use crate::window::{ActiveCycle, BudgetTimezone, ResolvedCycle, resolve_rule_cycle, resolve_timezone};
+use crate::window::{
+    ActiveCycle, BudgetTimezone, ResolvedCycle, resolve_rule_cycle, resolve_timezone,
+};
 
 pub const GUEST_SANITIZED_BUDGET_MESSAGE: &str =
     "Service budget limit reached; the administrator has been notified.";
@@ -88,14 +88,18 @@ impl EvaluatedRule {
     }
 }
 
+type LedgerFactory = Box<dyn Fn() -> Result<Arc<dyn BudgetStore>, String> + Send + Sync>;
+type ScopedRule<'a> = (String, String, Option<&'a str>, &'a BudgetRule);
+type WarnLatchKey = (String, String, i64, AlertKind);
+
 pub struct BudgetService {
     config_store: Arc<dyn BudgetConfigStore>,
-    ledger_factory: Box<dyn Fn() -> Result<Arc<dyn BudgetStore>, String> + Send + Sync>,
+    ledger_factory: LedgerFactory,
     ledger_cache: Mutex<Option<Arc<dyn BudgetStore>>>,
     clock: Arc<dyn Clock>,
     subscriptions: Arc<dyn SubscriptionClassifier>,
     alert_sink: RwLock<Option<BudgetAlertSink>>,
-    session_warn_latches: Mutex<HashSet<(String, String, i64, AlertKind)>>,
+    session_warn_latches: Mutex<HashSet<WarnLatchKey>>,
     session_unpriced_latches: Mutex<HashSet<(String, String, String)>>,
 }
 
@@ -173,6 +177,7 @@ impl BudgetService {
         Ok(opened)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_persistent_alert(
         &self,
         store: &dyn BudgetStore,
@@ -208,7 +213,7 @@ impl BudgetService {
         &self,
         config: &'a BudgetConfig,
         provider_id: &str,
-    ) -> (bool, Vec<(String, String, Option<&'a str>, &'a BudgetRule)>) {
+    ) -> (bool, Vec<ScopedRule<'a>>) {
         let is_sub = !provider_id.is_empty() && self.subscriptions.is_subscription(provider_id);
         let mut rules = Vec::new();
         if !is_sub && let Some(global) = &config.global {
@@ -251,7 +256,10 @@ impl BudgetService {
             return Ok(stale_warning);
         }
 
-        if config.unpriced_models == UnpricedPolicy::Block && !is_sub && !model_has_pricing(request.model_cost.as_ref()) {
+        if config.unpriced_models == UnpricedPolicy::Block
+            && !is_sub
+            && !model_has_pricing(request.model_cost.as_ref())
+        {
             let model_display = if request.provider_id.is_empty() {
                 "<unknown>".to_string()
             } else {
@@ -572,7 +580,12 @@ impl BudgetService {
                 "Budget warning ({} cycle): ${:.2} / ${:.2} ({pct:.0}%).",
                 ev.scope_label, ev.cycle_spend, ev.rule.limit_usd
             );
-            if self.try_fire_session_warn(session_key, &ev.scope_key, ev.cycle.start_ms, AlertKind::WarnCycle) {
+            if self.try_fire_session_warn(
+                session_key,
+                &ev.scope_key,
+                ev.cycle.start_ms,
+                AlertKind::WarnCycle,
+            ) {
                 warnings.push(msg.clone());
             }
             self.emit_persistent_alert(
@@ -612,7 +625,12 @@ impl BudgetService {
                     "Budget warning ({} {} window): ${:.2} / ${:.2} ({pct:.0}%).",
                     ev.scope_label, win.length, w_spend, win.limit_usd
                 );
-                if self.try_fire_session_warn(session_key, &ev.scope_key, ev.cycle.start_ms, AlertKind::WarnWindow) {
+                if self.try_fire_session_warn(
+                    session_key,
+                    &ev.scope_key,
+                    ev.cycle.start_ms,
+                    AlertKind::WarnWindow,
+                ) {
                     warnings.push(msg.clone());
                 }
                 self.emit_persistent_alert(
@@ -663,7 +681,12 @@ impl BudgetService {
             rules_to_check.push(("global".into(), "global".into(), None, g));
         }
         for (p, r) in &config.providers {
-            rules_to_check.push((format!("provider:{p}"), format!("provider '{p}'"), Some(p.as_str()), r));
+            rules_to_check.push((
+                format!("provider:{p}"),
+                format!("provider '{p}'"),
+                Some(p.as_str()),
+                r,
+            ));
         }
 
         for (scope_key, scope_label, provider_filter, rule) in rules_to_check {
@@ -697,7 +720,9 @@ impl BudgetService {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .retain(|(_, s, c, k)| {
-                            !(s == &scope_key && *c == ev.cycle.start_ms && *k == AlertKind::WarnCycle)
+                            !(s == &scope_key
+                                && *c == ev.cycle.start_ms
+                                && *k == AlertKind::WarnCycle)
                         });
                 }
                 if let (Some(win), Some(w_spend)) = (&rule.window, ev.window_spend) {
@@ -793,7 +818,8 @@ impl BudgetService {
                 if provider_filter.is_some()
                     && let Some(g_rule) = &config.global
                     && !active_provider.is_some_and(|p| self.subscriptions.is_subscription(p))
-                    && let Ok(ResolvedCycle::Active(g_cycle)) = resolve_rule_cycle(g_rule, tz, now_ms)
+                    && let Ok(ResolvedCycle::Active(g_cycle)) =
+                        resolve_rule_cycle(g_rule, tz, now_ms)
                     && let Ok(g_ev) = self.evaluate_active_rule(
                         store.as_ref(),
                         "global",
@@ -860,10 +886,16 @@ impl BudgetService {
         let now_ms = self.clock.now_ms();
         let (scope_key, scope_label, provider_filter, rule) = match provider {
             Some(p) => {
-                let r = config.providers.get(p).ok_or_else(|| {
-                    format!("no budget rule configured for provider '{p}'")
-                })?;
-                (format!("provider:{p}"), format!("provider '{p}'"), Some(p), r)
+                let r = config
+                    .providers
+                    .get(p)
+                    .ok_or_else(|| format!("no budget rule configured for provider '{p}'"))?;
+                (
+                    format!("provider:{p}"),
+                    format!("provider '{p}'"),
+                    Some(p),
+                    r,
+                )
             }
             None => {
                 let r = config.global.as_ref().ok_or_else(|| {
@@ -991,16 +1023,22 @@ impl BudgetService {
     ) -> Result<(), String> {
         match resolve_rule_cycle(rule, tz, now_ms)? {
             ResolvedCycle::Scheduled { start_label, .. } => {
-                lines.push(format!("- {heading}: scheduled (starts {start_label}), limit ${:.2}", rule.limit_usd));
+                lines.push(format!(
+                    "- {heading}: scheduled (starts {start_label}), limit ${:.2}",
+                    rule.limit_usd
+                ));
             }
             ResolvedCycle::Expired { ended_label } => {
-                lines.push(format!("- {heading}: EXPIRED (ended {ended_label}, autoRenew=false) [BLOCKED]"));
+                lines.push(format!(
+                    "- {heading}: EXPIRED (ended {ended_label}, autoRenew=false) [BLOCKED]"
+                ));
             }
             ResolvedCycle::Active(cycle) => {
                 if breakdown_bounds.is_none() {
                     *breakdown_bounds = Some((cycle.start_ms, cycle.end_exclusive_ms));
                 }
-                let days_left = ((cycle.end_exclusive_ms - now_ms).max(0) + 86_399_999) / 86_400_000;
+                let days_left =
+                    ((cycle.end_exclusive_ms - now_ms).max(0) + 86_399_999) / 86_400_000;
                 let ev = self.evaluate_active_rule(
                     store,
                     scope_key,
@@ -1158,7 +1196,11 @@ mod tests {
                 }),
             })
             .unwrap_err();
-        assert!(err.reason.contains("Budget limit reached"), "{}", err.reason);
+        assert!(
+            err.reason.contains("Budget limit reached"),
+            "{}",
+            err.reason
+        );
         assert!(err.reason.contains("200.00"), "{}", err.reason);
     }
 
