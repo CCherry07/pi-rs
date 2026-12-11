@@ -1297,6 +1297,7 @@ async fn run_live_progress_bridge(
 
     loop {
         tokio::select! {
+            biased;
             () = bridge_stop_signal.wait() => {
                 break;
             }
@@ -1309,6 +1310,11 @@ async fn run_live_progress_bridge(
                 }
             }
             _ = throttle_interval.tick() => {
+                // Drain any already-queued events (especially `RunFinished`) before flushing
+                // non-terminal progress so a stale tick never races ahead of terminal settlement.
+                while let Ok(event) = live_rx.try_recv() {
+                    handle_live_progress_event(&state, &mut active_runs, event).await;
+                }
                 flush_dirty_runs(&state, &mut active_runs, &bridge_stop_signal).await;
             }
         }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,9 @@ const STREAMING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total bounded budget for closing all active CardKit streaming cards during channel shutdown/reload
 /// so cleanup fits cleanly inside `DaemonEngineOptions::channel_drain_timeout` (5s default).
 const SHUTDOWN_STREAMING_CLOSE_BUDGET: Duration = Duration::from_millis(3_500);
+/// Maximum number of recently retired `run_id` tombstones retained per thread to prevent late
+/// in-flight `update_live_progress` calls from spawning a duplicate card after `DirectReply`.
+const MAX_RETIRED_RUN_IDS_PER_THREAD: usize = 16;
 /// Maximum window during which a `Completed` progress card may be replaced in-place by an
 /// arriving `DirectReply` (prevents silent-run cards from being overwritten hours later).
 const COMPLETED_SLOT_REUSE_TTL: Duration = Duration::from_secs(30);
@@ -82,6 +85,23 @@ impl ActiveProgressCard {
 #[derive(Default)]
 struct ThreadProgressSlot {
     active: Option<ActiveProgressCard>,
+    retired_run_ids: VecDeque<String>,
+}
+
+impl ThreadProgressSlot {
+    fn is_run_retired(&self, run_id: &str) -> bool {
+        self.retired_run_ids.iter().any(|id| id == run_id)
+    }
+
+    fn record_retired_run(&mut self, run_id: String) {
+        if self.is_run_retired(&run_id) {
+            return;
+        }
+        if self.retired_run_ids.len() >= MAX_RETIRED_RUN_IDS_PER_THREAD {
+            self.retired_run_ids.pop_front();
+        }
+        self.retired_run_ids.push_back(run_id);
+    }
 }
 
 enum MessageDestination<'a> {
@@ -361,6 +381,14 @@ impl FeishuOutbound {
         snapshot: &RunProgressView,
         signal: &AbortSignal,
     ) -> Result<(), ChannelDeliveryError> {
+        if slot.is_run_retired(&target.run_id) {
+            return if signal.is_aborted() {
+                Err(ChannelDeliveryError::Aborted)
+            } else {
+                Ok(())
+            };
+        }
+
         let matches_active = slot
             .active
             .as_ref()
@@ -429,6 +457,8 @@ impl FeishuOutbound {
             active.completed = true;
             active.last_update_at = Instant::now();
             slot.active = Some(active);
+        } else if !keep_for_direct_reply {
+            slot.record_retired_run(active.run_id);
         }
 
         result
@@ -441,6 +471,10 @@ impl FeishuOutbound {
         snapshot: &RunProgressView,
         signal: &AbortSignal,
     ) -> Result<(), ChannelDeliveryError> {
+        if slot.is_run_retired(&target.run_id) {
+            return Ok(());
+        }
+
         // If a previous run's active card is still present, close its streaming mode before starting fresh.
         if let Some(existing) = slot.active.as_ref()
             && existing.run_id != target.run_id
@@ -681,7 +715,10 @@ impl FeishuOutbound {
                             slot.active = Some(active);
                             return Err(err.to_delivery_error());
                         }
-                        (Ok(()), Ok(())) => active.message_id,
+                        (Ok(()), Ok(())) => {
+                            slot.record_retired_run(active.run_id);
+                            active.message_id
+                        }
                     }
                 }
                 ActiveCardMode::Patch => {
@@ -703,6 +740,7 @@ impl FeishuOutbound {
                         }
                         return Err(delivery_err);
                     }
+                    slot.record_retired_run(active.run_id);
                     active.message_id
                 }
             }
@@ -2956,5 +2994,126 @@ mod tests {
                 "expected failed PATCH followed by successful retry PATCH"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn late_non_terminal_progress_after_direct_reply_does_not_create_duplicate_card() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let dir = TempTestDir::new("feishu-dup-card-guard");
+        let outbound = build_outbound(base_url, dir.path(), FeishuCardMode::Auto, 0);
+        let (_handle, signal) = AbortHandle::new();
+
+        let thread = ThreadKey::new("feishu", "oc_dup_guard");
+        let run1 = LiveProgressTarget {
+            thread: thread.clone(),
+            external_message_id: None,
+            run_id: "run-dup-1".to_owned(),
+        };
+
+        // 1. Run 1 opens its CardKit streaming card (`om_sent_1`).
+        outbound
+            .update_live_progress(
+                &run1,
+                &RunProgressView {
+                    stage: RunProgressStage::Starting,
+                    headline: Some("Starting...".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        // 2. DirectReply wins the race (Order A): replaces `om_sent_1` in-place and closes streaming.
+        let receipt = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-dup-1",
+                    thread.clone(),
+                    OutboundLevel::DirectReply,
+                    "北京明天多云，-1℃ ~ -8℃",
+                ),
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.external_message_id.as_deref(), Some("om_sent_1"));
+
+        let calls_after_direct_reply = state.calls().await.len();
+
+        // 3. A late in-flight non-terminal StreamingResponse tick followed by Completed arrives for
+        // the SAME `run-dup-1` after `deliver_direct_reply` released the slot lock.
+        outbound
+            .update_live_progress(
+                &run1,
+                &RunProgressView {
+                    stage: RunProgressStage::StreamingResponse,
+                    assistant_preview: Some("北京明天多云，-1℃ ~ -8℃".to_owned()),
+                    elapsed_ms: 84_000,
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+        outbound
+            .update_live_progress(
+                &run1,
+                &RunProgressView {
+                    stage: RunProgressStage::Completed,
+                    headline: Some("Completed".to_owned()),
+                    assistant_preview: Some("北京明天多云，-1℃ ~ -8℃".to_owned()),
+                    elapsed_ms: 84_200,
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+
+        let calls = state.calls().await;
+        assert_eq!(
+            calls.len(),
+            calls_after_direct_reply,
+            "late progress updates for a run already replaced by DirectReply must make ZERO HTTP calls"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+                .count(),
+            1,
+            "must NOT spawn a duplicate second card in the chat"
+        );
+
+        // 4. A brand-new run on the same thread MUST still create a fresh card normally.
+        let run2 = LiveProgressTarget {
+            thread,
+            external_message_id: None,
+            run_id: "run-dup-2".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &run2,
+                &RunProgressView {
+                    stage: RunProgressStage::Starting,
+                    headline: Some("Starting...".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal,
+            )
+            .await
+            .unwrap();
+
+        let calls = state.calls().await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "POST" && c.path == "/open-apis/im/v1/messages")
+                .count(),
+            2,
+            "a fresh subsequent run must still create its own progress card"
+        );
     }
 }
