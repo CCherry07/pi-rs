@@ -14,9 +14,11 @@ use async_trait::async_trait;
 use pi::MultiSessionManager;
 use pi::session::{
     OpenSessionOptions, PiSession, PluginContextBinding, PromptOutcome, SessionGenerationOverlay,
-    SessionRepository,
+    SessionInput, SessionRepository,
 };
-use pi_core::{ContentBlock, Message, PluginId, ToolCallId, ToolResult, ToolSpec};
+use pi_core::{
+    ContentBlock, ImageContent, Message, PluginId, StopReason, ToolCallId, ToolResult, ToolSpec,
+};
 use pi_daemon::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, ChannelThreadContextTool, DaemonError,
     DaemonStore, DueTimerJob, DueTimerSource, DurableInbox, DurableOutbox, FinalizeRunOutcome,
@@ -26,6 +28,7 @@ use pi_daemon::{
     resume_prompt_for_approval_resolution,
 };
 use pi_js_plugin::JsPluginHost;
+use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
 use pi_plugin::channel::{
     ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
 };
@@ -1397,8 +1400,17 @@ impl CodingDaemonSessionRunner {
         // exact target session thread (supporting both same-thread and cross-thread Owner DM approvals).
         let mut target_thread = claim.thread.clone();
         let mut target_access_profile = claim.access_profile.clone();
+        let is_guest_oncall_claim = claim.access_profile.is_guest_oncall();
+        let claim_reply_to_message_id = claim.envelopes.iter().rev().find_map(|env| {
+            env.external_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
         let mut run_ctx = RunOutboxContext::from_claim(claim).with_now_ms(now_ms);
         let mut prompt_sections = Vec::new();
+        let mut inbound_images: Vec<ImageContent> = Vec::new();
 
         for envelope in &claim.envelopes {
             match &envelope.kind {
@@ -1439,9 +1451,33 @@ impl CodingDaemonSessionRunner {
                     prompt_sections.push(resume_prompt_for_approval_resolution(&resolution));
                 }
                 _ => {
-                    prompt_sections.push(render_inbound_envelope(envelope));
+                    let (rendered, mut images) =
+                        render_inbound_envelope(envelope, is_guest_oncall_claim).await;
+                    prompt_sections.push(rendered);
+                    inbound_images.append(&mut images);
                 }
             }
+        }
+
+        if run_ctx.reply_to_message_id().is_none()
+            && target_thread == claim.thread
+            && let Some(ref msg_id) = claim_reply_to_message_id
+        {
+            run_ctx = run_ctx.with_reply_to_message_id(msg_id.clone());
+        }
+        if target_access_profile.is_guest_oncall() {
+            run_ctx = run_ctx.with_allowed_attachment_roots(Vec::new());
+        } else {
+            run_ctx = run_ctx
+                .with_allowed_attachment_roots(vec![
+                    self.home_dir.clone(),
+                    self.base_config
+                        .agent_dir
+                        .join("daemon")
+                        .join("attachments"),
+                    std::env::temp_dir(),
+                ])
+                .with_agent_dir(self.base_config.agent_dir.clone());
         }
 
         if claim.envelopes.len() > 1
@@ -1465,6 +1501,14 @@ impl CodingDaemonSessionRunner {
                 use_subagent_origin,
             )
             .await?;
+
+        if cached.is_guest_oncall {
+            run_ctx = run_ctx.with_allowed_attachment_roots(Vec::new());
+        } else {
+            run_ctx = run_ctx
+                .with_allowed_attachment_roots(cached.state.allowed_attachment_roots())
+                .with_agent_dir(self.base_config.agent_dir.clone());
+        }
 
         cached.state.set_background_wake(use_subagent_origin);
         cached
@@ -1490,10 +1534,13 @@ impl CodingDaemonSessionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
+        let run_reply_to_message_id = run_ctx.reply_to_message_id().map(str::to_owned);
         let observer_guard = active_live_sink.as_ref().map(|sink| {
             sink(pi_daemon::DaemonLiveEvent::RunStarted {
                 session_id: session_id.clone(),
                 claim_id: Some(claim.claim_id.clone()),
+                thread: Some(target_thread.clone()),
+                reply_to_message_id: run_reply_to_message_id.clone(),
             });
             host_impl::spawn_live_event_forwarder(
                 cached.session.observe(),
@@ -1502,7 +1549,12 @@ impl CodingDaemonSessionRunner {
             )
         });
 
-        let prompt_result = cached.session.current().prompt(prompt_text).await;
+        let session_input = if inbound_images.is_empty() {
+            SessionInput::new(prompt_text)
+        } else {
+            SessionInput::new(prompt_text).with_images(inbound_images)
+        };
+        let prompt_result = cached.session.current().prompt(session_input).await;
         if let Some(guard) = observer_guard {
             guard.finish().await;
         }
@@ -1525,6 +1577,11 @@ impl CodingDaemonSessionRunner {
 
         let all_approvals_after = self.approvals.list_approvals(Some(&session_id))?;
         let deferred_for_approval = all_approvals_after.len() > approvals_before;
+        let finish_error = if deferred_for_approval {
+            None
+        } else {
+            extract_run_finish_error(&prompt_outcome)
+        };
         if let Some(ref sink) = active_live_sink {
             for approval in all_approvals_after.iter().skip(approvals_before) {
                 sink(pi_daemon::DaemonLiveEvent::ApprovalRequested {
@@ -1536,7 +1593,7 @@ impl CodingDaemonSessionRunner {
                 session_id: session_id.clone(),
                 claim_id: Some(claim.claim_id.clone()),
                 deferred_for_approval,
-                error: None,
+                error: finish_error,
             });
         }
         if deferred_for_approval {
@@ -2129,7 +2186,12 @@ fn is_background_timer_or_alert_claim(claim: &InboxClaim) -> bool {
         })
 }
 
-fn render_inbound_envelope(envelope: &InboundEnvelope) -> String {
+const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
+
+async fn render_inbound_envelope(
+    envelope: &InboundEnvelope,
+    is_guest_oncall: bool,
+) -> (String, Vec<ImageContent>) {
     match &envelope.kind {
         InboundKind::Prompt {
             text,
@@ -2138,7 +2200,7 @@ fn render_inbound_envelope(envelope: &InboundEnvelope) -> String {
             ..
         } => {
             let mut out = text.clone();
-            append_attachments(&mut out, attachments);
+            let images = process_prompt_attachments(&mut out, attachments, is_guest_oncall).await;
             if let Some(ws) = workspace_hint
                 .as_deref()
                 .map(str::trim)
@@ -2146,7 +2208,7 @@ fn render_inbound_envelope(envelope: &InboundEnvelope) -> String {
             {
                 out.push_str(&format!("\n\n[Workspace hint: `{ws}`]"));
             }
-            out
+            (out, images)
         }
         InboundKind::Alert {
             title,
@@ -2162,7 +2224,7 @@ fn render_inbound_envelope(envelope: &InboundEnvelope) -> String {
             {
                 out.push_str(&format!("\n\n[Workspace hint: `{ws}`]"));
             }
-            out
+            (out, Vec::new())
         }
         InboundKind::TimerWake {
             job_id,
@@ -2179,20 +2241,26 @@ fn render_inbound_envelope(envelope: &InboundEnvelope) -> String {
             {
                 out.push_str(&format!("\n\n[Workspace hint: `{ws}`]"));
             }
-            out
+            (out, Vec::new())
         }
         InboundKind::ApprovalDecision {
             approval_id,
             decision,
             actor_id,
-        } => format!("Approval decision on {approval_id} by {actor_id}: {decision:?}"),
-        InboundKind::Control { action } => match action {
-            ControlAction::Steer { text } => text.clone(),
-            ControlAction::Interrupt => "[Control: Interrupt]".to_owned(),
-            ControlAction::AdoptSession { session_id } => {
-                format!("[Control: AdoptSession {session_id}]")
-            }
-        },
+        } => (
+            format!("Approval decision on {approval_id} by {actor_id}: {decision:?}"),
+            Vec::new(),
+        ),
+        InboundKind::Control { action } => (
+            match action {
+                ControlAction::Steer { text } => text.clone(),
+                ControlAction::Interrupt => "[Control: Interrupt]".to_owned(),
+                ControlAction::AdoptSession { session_id } => {
+                    format!("[Control: AdoptSession {session_id}]")
+                }
+            },
+            Vec::new(),
+        ),
     }
 }
 
@@ -2221,18 +2289,167 @@ fn render_coalesced_alerts(envelopes: &[InboundEnvelope]) -> String {
     lines.join("\n")
 }
 
-fn append_attachments(out: &mut String, attachments: &[InboundAttachment]) {
-    if attachments.is_empty() {
-        return;
+fn resolve_local_attachment_path(uri_or_data: &str) -> Option<PathBuf> {
+    let trimmed = uri_or_data.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return None;
     }
-    out.push_str("\n\nAttachments:");
+    let raw = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+async fn process_prompt_attachments(
+    out: &mut String,
+    attachments: &[InboundAttachment],
+    is_guest_oncall: bool,
+) -> Vec<ImageContent> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let attachments_owned = attachments.to_vec();
+    let (images, image_notes, file_hints) = tokio::task::spawn_blocking(move || {
+        process_prompt_attachments_blocking(&attachments_owned, is_guest_oncall)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
+
+    for note in image_notes {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&note);
+    }
+
+    if !is_guest_oncall && !file_hints.is_empty() {
+        out.push_str("\n\nAttachments:");
+        for line in file_hints {
+            out.push('\n');
+            out.push_str(&line);
+        }
+    }
+
+    images
+}
+
+fn process_prompt_attachments_blocking(
+    attachments: &[InboundAttachment],
+    is_guest_oncall: bool,
+) -> (Vec<ImageContent>, Vec<String>, Vec<String>) {
+    let mut images = Vec::new();
+    let mut image_notes = Vec::new();
+    let mut file_hints = Vec::new();
+    let policy = ImagePolicy::default();
+
     for att in attachments {
-        let mime = att
+        let declared_image = att
             .mime_type
             .as_deref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
-        out.push_str(&format!("\n- {}{}: {}", att.name, mime, att.uri_or_data));
+            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"));
+
+        if let Some(local_path) = resolve_local_attachment_path(&att.uri_or_data) {
+            let meta = fs::metadata(&local_path).ok();
+            let is_readable_regular_file = meta.as_ref().is_some_and(|m| {
+                m.is_file() && m.len() > 0 && m.len() <= MAX_INBOUND_IMAGE_READ_BYTES
+            });
+
+            let maybe_image_bytes = if is_readable_regular_file {
+                if declared_image {
+                    fs::read(&local_path).ok()
+                } else if att.mime_type.is_none() {
+                    fs::read(&local_path)
+                        .ok()
+                        .filter(|bytes| detect_mime_type(bytes).is_some())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(bytes) = maybe_image_bytes {
+                match process_image(&bytes, &policy) {
+                    Ok(processed) => {
+                        images.push(processed.content);
+                        if !processed.hints.is_empty() {
+                            image_notes.push(processed.hints.join("\n"));
+                        }
+                    }
+                    Err(err) => {
+                        if is_guest_oncall {
+                            image_notes.push(format!(
+                                "[Image attachment `{}` could not be loaded]",
+                                att.name
+                            ));
+                        } else {
+                            image_notes.push(format!(
+                                "[Image attachment `{}` could not be processed: {err}]",
+                                att.name
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if declared_image {
+                if is_guest_oncall {
+                    image_notes.push(format!(
+                        "[Image attachment `{}` could not be loaded]",
+                        att.name
+                    ));
+                } else {
+                    image_notes.push(format!(
+                        "[Image attachment `{}` could not be read from local file]",
+                        att.name
+                    ));
+                }
+                continue;
+            }
+        }
+
+        // Non-image attachments: expose read-only local path hints ONLY for Owner.
+        // GuestOncall strictly strips/ignores non-image local file paths.
+        if !is_guest_oncall {
+            let mime = att
+                .mime_type
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            file_hints.push(format!("- {}{}: {}", att.name, mime, att.uri_or_data));
+        }
+    }
+
+    (images, image_notes, file_hints)
+}
+
+fn extract_run_finish_error(outcome: &PromptOutcome) -> Option<String> {
+    let PromptOutcome::Agent(agent_outcome) = outcome else {
+        return None;
+    };
+    let assistant = agent_outcome
+        .new_messages
+        .iter()
+        .rev()
+        .find_map(|msg| match msg {
+            Message::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })?;
+    match assistant.stop_reason {
+        StopReason::Aborted => Some("run interrupted".to_owned()),
+        StopReason::Error => Some(
+            assistant
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "provider error".to_owned()),
+        ),
+        _ => None,
     }
 }
 

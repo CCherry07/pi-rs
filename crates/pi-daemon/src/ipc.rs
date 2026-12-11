@@ -219,6 +219,10 @@ pub enum DaemonLiveEvent {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claim_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_message_id: Option<String>,
     },
     RunFinished {
         session_id: String,
@@ -278,6 +282,10 @@ impl<'de> Deserialize<'de> for DaemonLiveEvent {
                 session_id: String,
                 #[serde(default)]
                 claim_id: Option<String>,
+                #[serde(default)]
+                thread: Option<ThreadKey>,
+                #[serde(default)]
+                reply_to_message_id: Option<String>,
             },
             RunFinished {
                 session_id: String,
@@ -346,9 +354,13 @@ impl<'de> Deserialize<'de> for DaemonLiveEvent {
             NonMessageEvent::RunStarted {
                 session_id,
                 claim_id,
+                thread,
+                reply_to_message_id,
             } => Self::RunStarted {
                 session_id,
                 claim_id,
+                thread,
+                reply_to_message_id,
             },
             NonMessageEvent::RunFinished {
                 session_id,
@@ -2195,6 +2207,421 @@ mod tests {
         assert_eq!(status.inbox.pending, 0);
         assert_eq!(status.inbox.claimed, 0);
         assert_eq!(status.inbox.completed, 0);
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
+
+    struct NoProgressChannelPlugin {
+        progress_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[pi_plugin::channel_plugin]
+    impl pi_plugin::channel::ChannelPlugin for NoProgressChannelPlugin {
+        type Options = ();
+
+        fn channel_id(&self) -> &str {
+            "no-progress"
+        }
+
+        fn capabilities(&self) -> pi_plugin::channel::ChannelCapabilities {
+            pi_plugin::channel::ChannelCapabilities {
+                live_progress: false,
+                interactive_buttons: false,
+                thread_context: false,
+                attachments: false,
+            }
+        }
+
+        async fn deliver(
+            &self,
+            _item: pi_plugin::channel::OutboundDelivery,
+            _signal: pi_plugin::AbortSignal,
+        ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+        {
+            Ok(pi_plugin::channel::OutboundReceipt::default())
+        }
+
+        async fn update_live_progress(
+            &self,
+            _target: &pi_plugin::channel::LiveProgressTarget,
+            _snapshot: &pi_plugin::channel::RunProgressView,
+            _signal: pi_plugin::AbortSignal,
+        ) -> Result<(), pi_plugin::channel::ChannelDeliveryError> {
+            self.progress_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_bridges_live_events_to_channel_progress_with_throttle_and_terminal_flush() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use pi_plugin::channel::RunProgressStage;
+
+        // 0. Wire backward-compatibility check for `DaemonLiveEvent::RunStarted`.
+        let legacy_run_started: DaemonLiveEvent =
+            serde_json::from_str(r#"{"event":"runStarted","sessionId":"s-old","claimId":"c-old"}"#)
+                .expect("legacy RunStarted without thread/replyToMessageId must deserialize");
+        assert_eq!(
+            legacy_run_started,
+            DaemonLiveEvent::RunStarted {
+                session_id: "s-old".to_owned(),
+                claim_id: Some("c-old".to_owned()),
+                thread: None,
+                reply_to_message_id: None,
+            }
+        );
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let webhook = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("progress-secret"))
+                .unwrap(),
+        );
+        let no_progress_calls = Arc::new(AtomicUsize::new(0));
+        let no_progress = Arc::new(NoProgressChannelPlugin {
+            progress_calls: Arc::clone(&no_progress_calls),
+        });
+        let driver =
+            Arc::new(ChannelPluginDriver::new(vec![webhook.clone(), no_progress]).unwrap());
+
+        let options = DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(40),
+            ..DaemonEngineOptions::default()
+        };
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let _ = client.status().await.expect("daemon ready");
+
+        // 1. Run 1: rapid TextDelta / ToolStart / ToolEnd burst + RunFinished -> throttled + Completed.
+        let thread_1 = ThreadKey::thread("local-webhook", "chat-1", "root-1");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-prog-1".to_owned(),
+            claim_id: Some("claim-1".to_owned()),
+            thread: Some(thread_1.clone()),
+            reply_to_message_id: Some("msg-origin-1".to_owned()),
+        });
+        for i in 0..15 {
+            host.emit(DaemonLiveEvent::TextDelta {
+                session_id: "sess-prog-1".to_owned(),
+                delta: format!("chunk-{i} "),
+            });
+        }
+        host.emit(DaemonLiveEvent::ToolStart {
+            session_id: "sess-prog-1".to_owned(),
+            tool_call_id: "tc-1".to_owned(),
+            tool_name: "read".to_owned(),
+            args_json: r#"{"path":"src/lib.rs"}"#.to_owned(),
+        });
+        host.emit(DaemonLiveEvent::ToolEnd {
+            session_id: "sess-prog-1".to_owned(),
+            tool_call_id: "tc-1".to_owned(),
+            tool_name: "read".to_owned(),
+            output_preview: "fn main() {}".to_owned(),
+            is_error: false,
+        });
+        // Sleep > throttle interval so at least one throttled intermediate update flushes.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        host.emit(DaemonLiveEvent::TextDelta {
+            session_id: "sess-prog-1".to_owned(),
+            delta: "final answer.".to_owned(),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-prog-1".to_owned(),
+            claim_id: Some("claim-1".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let run1_updates = loop {
+            let updates: Vec<_> = webhook
+                .progress_updates()
+                .into_iter()
+                .filter(|(target, _)| target.run_id == "claim-1")
+                .collect();
+            if updates
+                .last()
+                .is_some_and(|(_, view)| view.stage == RunProgressStage::Completed)
+            {
+                break updates;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Completed progress flush; got: {updates:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert!(
+            run1_updates.len() >= 2 && run1_updates.len() < 10,
+            "expected throttled updates (between 2 and 9 for 18+ raw events), got {}",
+            run1_updates.len()
+        );
+        for (target, _) in &run1_updates {
+            assert_eq!(target.thread, thread_1);
+            assert_eq!(target.external_message_id.as_deref(), Some("msg-origin-1"));
+        }
+        let (_, final_view_1) = run1_updates.last().unwrap();
+        assert_eq!(final_view_1.stage, RunProgressStage::Completed);
+        assert!(
+            final_view_1
+                .assistant_preview
+                .as_deref()
+                .unwrap_or_default()
+                .contains("final answer."),
+            "final progress view should preserve accumulated preview: {final_view_1:?}"
+        );
+        assert!(
+            !final_view_1.recent_tool_cards.is_empty(),
+            "final progress view should include recent tool cards: {final_view_1:?}"
+        );
+
+        // 2. Run 2: RunFinished with error -> immediate Failed flush.
+        let thread_2 = ThreadKey::new("local-webhook", "chat-2");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-prog-2".to_owned(),
+            claim_id: Some("claim-2".to_owned()),
+            thread: Some(thread_2.clone()),
+            reply_to_message_id: Some("msg-origin-2".to_owned()),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-prog-2".to_owned(),
+            claim_id: Some("claim-2".to_owned()),
+            deferred_for_approval: false,
+            error: Some("provider returned 503".to_owned()),
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let run2_updates = loop {
+            let updates: Vec<_> = webhook
+                .progress_updates()
+                .into_iter()
+                .filter(|(target, _)| target.run_id == "claim-2")
+                .collect();
+            if updates
+                .last()
+                .is_some_and(|(_, view)| view.stage == RunProgressStage::Failed)
+            {
+                break updates;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Failed progress flush; got: {updates:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            run2_updates
+                .last()
+                .unwrap()
+                .0
+                .external_message_id
+                .as_deref(),
+            Some("msg-origin-2")
+        );
+
+        // 3. Run 3: ApprovalRequested -> immediate AwaitingApproval flush (not overwritten by deferred RunFinished).
+        let thread_3 = ThreadKey::new("local-webhook", "chat-3");
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-prog-3".to_owned(),
+            claim_id: Some("claim-3".to_owned()),
+            thread: Some(thread_3.clone()),
+            reply_to_message_id: Some("msg-origin-3".to_owned()),
+        });
+        host.emit(DaemonLiveEvent::ApprovalRequested {
+            session_id: "sess-prog-3".to_owned(),
+            approval: Box::new(PendingApproval {
+                approval_id: "appr-prog-3".to_owned(),
+                session_id: "sess-prog-3".to_owned(),
+                run_id: "claim-3".to_owned(),
+                tool_call_id: "tc-appr-3".to_owned(),
+                tool_name: "bash".to_owned(),
+                canonical_args_json: r#"{"command":"git push"}"#.to_owned(),
+                canonical_args_hash: "hash-3".to_owned(),
+                summary: "Run git push".to_owned(),
+                thread: Some(thread_3.clone()),
+                workspace: None,
+                status: crate::ApprovalStatus::Pending,
+                created_at_ms: 1_000,
+                expires_at_ms: 100_000,
+                resolved_at_ms: None,
+                resolved_by: None,
+                resolution_note: None,
+            }),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-prog-3".to_owned(),
+            claim_id: Some("claim-3".to_owned()),
+            deferred_for_approval: true,
+            error: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let updates: Vec<_> = webhook
+                .progress_updates()
+                .into_iter()
+                .filter(|(target, _)| target.run_id == "claim-3")
+                .collect();
+            if updates
+                .iter()
+                .any(|(_, view)| view.stage == RunProgressStage::AwaitingApproval)
+            {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let final_updates: Vec<_> = webhook
+                    .progress_updates()
+                    .into_iter()
+                    .filter(|(target, _)| target.run_id == "claim-3")
+                    .collect();
+                assert_eq!(
+                    final_updates.last().unwrap().1.stage,
+                    RunProgressStage::AwaitingApproval,
+                    "deferred RunFinished must not overwrite AwaitingApproval with Completed: {final_updates:?}"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for AwaitingApproval flush; got: {updates:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 4. Channel advertising `live_progress: false` must never receive `update_live_progress`.
+        host.emit(DaemonLiveEvent::RunStarted {
+            session_id: "sess-no-prog".to_owned(),
+            claim_id: Some("claim-np".to_owned()),
+            thread: Some(ThreadKey::new("no-progress", "chat-np")),
+            reply_to_message_id: None,
+        });
+        host.emit(DaemonLiveEvent::TextDelta {
+            session_id: "sess-no-prog".to_owned(),
+            delta: "ignored for non-progress channel".to_owned(),
+        });
+        host.emit(DaemonLiveEvent::RunFinished {
+            session_id: "sess-no-prog".to_owned(),
+            claim_id: Some("claim-np".to_owned()),
+            deferred_for_approval: false,
+            error: None,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            no_progress_calls.load(Ordering::SeqCst),
+            0,
+            "channel with capabilities().live_progress == false must never be called"
+        );
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_code_redemption_through_engine_enqueues_confirmation_outbox_delivery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let webhook = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("pair-test-secret"))
+                .unwrap(),
+        );
+        let driver = Arc::new(ChannelPluginDriver::new(vec![webhook.clone()]).unwrap());
+        let options = DaemonEngineOptions {
+            outbox_dispatch_interval: Duration::from_millis(20),
+            ..DaemonEngineOptions::default()
+        };
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+        let addr = tokio::time::timeout(Duration::from_secs(2), webhook.wait_until_listening())
+            .await
+            .expect("webhook listening");
+
+        let pair_report = client
+            .pair(Some("local-webhook".to_owned()), false, None)
+            .await
+            .expect("issue 6-digit pairing code");
+        let code = pair_report
+            .issued_code
+            .expect("6-digit pairing code must be issued");
+        assert_eq!(code.len(), 6);
+
+        // Redeem the 6-digit code through the channel's `InboxSink` via its HTTP endpoint.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "senderId": "owner-bob",
+            "text": code,
+            "externalMessageId": "pair-msg-1",
+            "dedupeKey": "pair-dedupe-1"
+        }))
+        .unwrap();
+        let req = format!(
+            "POST /v1/inbox/owner-dm HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pair-test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        stream.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 202") || resp_text.starts_with("HTTP/1.1 200"),
+            "unexpected webhook response: {resp_text}"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deliveries = loop {
+            let list = webhook.deliveries();
+            if !list.is_empty() {
+                break list;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pairing confirmation DirectReply delivery"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+
+        assert_eq!(deliveries.len(), 1);
+        let receipt_msg = &deliveries[0];
+        assert_eq!(
+            receipt_msg.level,
+            pi_plugin::channel::OutboundLevel::DirectReply
+        );
+        assert_eq!(
+            receipt_msg.target,
+            ThreadKey::new("local-webhook", "owner-dm")
+        );
+        assert_eq!(
+            receipt_msg.reply_to_message_id.as_deref(),
+            Some("pair-msg-1")
+        );
+        assert!(
+            receipt_msg.body.contains("/stop") && receipt_msg.body.contains("/adopt"),
+            "pairing confirmation must mention /stop and /adopt shortcuts, got: {}",
+            receipt_msg.body
+        );
 
         client.stop().await.unwrap();
         running.stop_and_join().await.unwrap();

@@ -205,15 +205,51 @@ impl DaemonSessionState {
             .clone()
     }
 
+    /// Returns canonicalizable attachment root allowlist for Owner sessions
+    /// (`[active_workspace_roots..., <agent_dir>/daemon/attachments, std::env::temp_dir()]`),
+    /// or an empty list for `GuestOncall` sessions.
+    pub(crate) fn allowed_attachment_roots(&self) -> Vec<PathBuf> {
+        if self.is_guest_oncall {
+            return Vec::new();
+        }
+        let ws_state = self
+            .workspace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut roots = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !roots.iter().any(|existing| existing == &path) {
+                roots.push(path);
+            }
+        };
+        push_unique(ws_state.snapshot.cwd().to_path_buf());
+        for root in ws_state.snapshot.roots() {
+            push_unique(root.path.clone());
+        }
+        if let Some(ref wt) = ws_state.worktree {
+            push_unique(wt.worktree_path.clone());
+        }
+        push_unique(self.agent_dir.join("daemon").join("attachments"));
+        push_unique(std::env::temp_dir());
+        roots
+    }
+
     /// Returns the live [`RunOutboxContext`] synchronized with any active `workspace_enter`
-    /// workspace promotion so tools and [`pi_daemon::ApprovalGatePlugin`] observe live `workspace`
-    /// and `now_ms` across warm cached wakes and mid-turn promotions.
+    /// workspace promotion and attachment root allowlist so tools and
+    /// [`pi_daemon::ApprovalGatePlugin`] observe live `workspace`, `allowed_attachment_roots`,
+    /// `agent_dir`, and `now_ms` across warm cached wakes and mid-turn promotions.
     pub(crate) fn effective_run_context(&self) -> Option<RunOutboxContext> {
         let mut ctx = self.current_run_context()?;
-        if !self.is_guest_oncall
-            && let Some(active_ws) = self.active_workspace_name()
-        {
-            ctx = ctx.with_workspace(active_ws);
+        if self.is_guest_oncall {
+            ctx = ctx.with_allowed_attachment_roots(Vec::new());
+        } else {
+            if let Some(active_ws) = self.active_workspace_name() {
+                ctx = ctx.with_workspace(active_ws);
+            }
+            ctx = ctx
+                .with_allowed_attachment_roots(self.allowed_attachment_roots())
+                .with_agent_dir(self.agent_dir.clone());
         }
         Some(ctx)
     }
@@ -526,6 +562,7 @@ impl Tool for WorkspaceEnterTool {
                 context_files: context_files.clone(),
             };
         }
+        let updated_attachment_roots = self.state.allowed_attachment_roots();
         {
             let mut run_ctx_guard = self
                 .state
@@ -533,7 +570,12 @@ impl Tool for WorkspaceEnterTool {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing_ctx) = run_ctx_guard.take() {
-                *run_ctx_guard = Some(existing_ctx.with_workspace(preset.name.clone()));
+                *run_ctx_guard = Some(
+                    existing_ctx
+                        .with_workspace(preset.name.clone())
+                        .with_allowed_attachment_roots(updated_attachment_roots)
+                        .with_agent_dir(self.state.agent_dir.clone()),
+                );
             }
         }
         {
@@ -746,5 +788,121 @@ mod tests {
             allowlisted_build_commands: Vec::new(),
         });
         assert!(state.is_project_trusted());
+    }
+
+    #[test]
+    fn effective_run_context_updates_allowed_attachment_roots_for_owner_and_stays_empty_for_guest()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let home_dir = agent_dir.join("daemon/home");
+        let wt_dir = agent_dir.join("daemon/worktrees/ws/s1");
+        let secondary_dir = temp.path().join("secondary");
+        for dir in [&home_dir, &wt_dir, &secondary_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let (trust, _rx) =
+            ProjectTrustService::new(&agent_dir, None, false, DefaultProjectTrust::Ask).unwrap();
+
+        let owner_state = DaemonSessionState::new(
+            agent_dir.clone(),
+            trust.clone(),
+            false,
+            DaemonWorkspaceState {
+                workspace_name: None,
+                mode: None,
+                snapshot: WorkspaceSpec::from_cwd(&home_dir).snapshot(),
+                confine_to_roots: false,
+                worktree: None,
+                workspace_instructions: None,
+                context_files: Vec::new(),
+            },
+            AccessProfile::owner(),
+            Vec::new(),
+            None,
+        );
+        let thread = pi_plugin::channel::ThreadKey::new("local-webhook", "dm-owner");
+        owner_state.set_run_context(Some(RunOutboxContext::conversational(thread.clone())), 0);
+
+        let before = owner_state.effective_run_context().unwrap();
+        assert_eq!(before.agent_dir(), Some(agent_dir.as_path()));
+        assert!(before.allowed_attachment_roots().contains(&home_dir));
+        assert!(
+            before
+                .allowed_attachment_roots()
+                .contains(&agent_dir.join("daemon").join("attachments"))
+        );
+        assert!(
+            before
+                .allowed_attachment_roots()
+                .contains(&std::env::temp_dir())
+        );
+        assert!(!before.allowed_attachment_roots().contains(&wt_dir));
+
+        let wt_spec = WorkspaceSpec::new(
+            vec![
+                WorkspaceRoot::external("primary", "ws", &wt_dir),
+                WorkspaceRoot::external("secondary", "shared", &secondary_dir),
+            ],
+            WorkspaceRootId::new("primary"),
+            &wt_dir,
+        )
+        .unwrap();
+        owner_state.apply_persisted(&PersistedDaemonWorkspaceState {
+            workspace_name: "ws".to_owned(),
+            mode: WorkspaceEnterMode::IsolatedWorktree,
+            active_cwd: wt_dir.clone(),
+            source_repo_root: None,
+            spec: wt_spec,
+            confine_to_roots: true,
+            worktree: None,
+            allowlisted_build_commands: Vec::new(),
+        });
+
+        let after = owner_state.effective_run_context().unwrap();
+        assert_eq!(after.workspace(), Some("ws"));
+        assert!(after.allowed_attachment_roots().contains(&wt_dir));
+        assert!(after.allowed_attachment_roots().contains(&secondary_dir));
+        assert!(
+            after
+                .allowed_attachment_roots()
+                .contains(&agent_dir.join("daemon").join("attachments"))
+        );
+        assert!(
+            after
+                .allowed_attachment_roots()
+                .contains(&std::env::temp_dir())
+        );
+
+        let guest_state = DaemonSessionState::new(
+            agent_dir,
+            trust,
+            false,
+            DaemonWorkspaceState {
+                workspace_name: Some("ws".to_owned()),
+                mode: Some(WorkspaceEnterMode::ReadOnly),
+                snapshot: WorkspaceSpec::from_cwd(&wt_dir).snapshot(),
+                confine_to_roots: true,
+                worktree: None,
+                workspace_instructions: None,
+                context_files: Vec::new(),
+            },
+            AccessProfile::guest_oncall("ws"),
+            Vec::new(),
+            None,
+        );
+        guest_state.set_run_context(
+            Some(
+                RunOutboxContext::conversational(thread)
+                    .with_access_profile(AccessProfile::guest_oncall("ws")),
+            ),
+            0,
+        );
+        let guest_ctx = guest_state.effective_run_context().unwrap();
+        assert!(
+            guest_ctx.allowed_attachment_roots().is_empty(),
+            "guest oncall allowed_attachment_roots must remain empty"
+        );
     }
 }

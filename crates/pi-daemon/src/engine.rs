@@ -1,15 +1,20 @@
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
 use pi_plugin::channel::{
     ApprovalAction, ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal,
     ChannelRuntimeContext, InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink,
-    ReplyPolicy, ThreadKey,
+    LiveProgressTarget, OutboundLevel, ReplyPolicy, RunProgressStage, RunProgressView, ThreadKey,
 };
-use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
+use pi_plugin::{
+    AbortHandle, AbortSignal, FrameStyle, PrepareContext, Presentation, SemanticColor, StatusIcon,
+    ViewBlock, ViewLine, ViewSpan, ViewStyle,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast};
@@ -22,9 +27,9 @@ use crate::ipc::{
     write_ndjson_frame,
 };
 use crate::{
-    ApprovalService, DaemonError, DaemonStore, DurableInbox, DurableOutbox, GlobalTimerTicker,
-    InboxClaim, OutboxDispatcher, PAIRING_CODE_TTL_MS, PairingService, PrivateDaemonDir,
-    TimerRunOutcome,
+    AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DurableInbox, DurableOutbox,
+    GlobalTimerTicker, InboxClaim, OutboxDispatcher, OutboxEnqueueRequest, PAIRING_CODE_TTL_MS,
+    PairingService, PrivateDaemonDir, TimerRunOutcome,
 };
 
 /// Callback invoked whenever a running session emits a live transcript/tool/approval event.
@@ -107,6 +112,7 @@ pub struct DaemonEngineOptions {
     pub idle_check_interval: Duration,
     pub timer_tick_interval: Duration,
     pub outbox_dispatch_interval: Duration,
+    pub progress_throttle_interval: Duration,
     pub channel_drain_timeout: Duration,
     pub prepare_context: PrepareContext,
     pub channel_reload_fn: Option<ChannelFactoryReloadFn>,
@@ -121,6 +127,10 @@ impl std::fmt::Debug for DaemonEngineOptions {
             .field("idle_check_interval", &self.idle_check_interval)
             .field("timer_tick_interval", &self.timer_tick_interval)
             .field("outbox_dispatch_interval", &self.outbox_dispatch_interval)
+            .field(
+                "progress_throttle_interval",
+                &self.progress_throttle_interval,
+            )
             .field("channel_drain_timeout", &self.channel_drain_timeout)
             .finish_non_exhaustive()
     }
@@ -133,6 +143,7 @@ impl Default for DaemonEngineOptions {
             idle_check_interval: Duration::from_millis(50),
             timer_tick_interval: Duration::from_secs(1),
             outbox_dispatch_interval: Duration::from_millis(250),
+            progress_throttle_interval: Duration::from_millis(300),
             channel_drain_timeout: Duration::from_secs(5),
             prepare_context: PrepareContext::default(),
             channel_reload_fn: None,
@@ -143,13 +154,51 @@ impl Default for DaemonEngineOptions {
 
 struct NotifyingInboxSink {
     inbox: DurableInbox,
+    outbox: DurableOutbox,
     wake_notify: Arc<Notify>,
 }
 
 #[async_trait]
 impl InboxSink for NotifyingInboxSink {
     async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
-        let receipt = InboxSink::admit(&self.inbox, envelope).await?;
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let reply_to_message_id = envelope
+            .external_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let outcome = match DurableInbox::admit(&self.inbox, envelope, now_ms) {
+            Ok(outcome) => outcome,
+            Err(DaemonError::InvalidInput(message)) => {
+                return Err(InboxAdmitError::Rejected(message));
+            }
+            Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+        };
+        if let AdmitOutcome::Paired {
+            ref channel_id,
+            ref owner_user_id,
+            ref default_route,
+            ..
+        } = outcome
+        {
+            let mut req = OutboxEnqueueRequest::to_thread(
+                default_route.clone(),
+                OutboundLevel::DirectReply,
+                format!(
+                    "Owner pairing confirmed for channel `{channel_id}` (owner `{owner_user_id}`).\n\n\
+                     Available shortcuts:\n\
+                     - `/stop` — interrupt the active run in this thread\n\
+                     - `/adopt <session_id>` — bind this thread to an existing Pi session"
+                ),
+            )
+            .with_title("Owner Pairing Confirmed");
+            if let Some(msg_id) = reply_to_message_id {
+                req = req.with_reply_to_message_id(msg_id);
+            }
+            let _ = self.outbox.enqueue(req, now_ms);
+        }
+        let receipt = outcome.to_receipt();
         if !receipt.ignored && !receipt.deduplicated {
             self.wake_notify.notify_one();
         }
@@ -192,6 +241,7 @@ impl EngineSharedState {
     fn channel_runtime_context(&self) -> ChannelRuntimeContext {
         let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink {
             inbox: self.inbox.clone(),
+            outbox: self.outbox.clone(),
             wake_notify: Arc::clone(&self.wake_notify),
         });
         ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone())
@@ -352,7 +402,19 @@ impl BoundDaemonEngine {
             daemon_dir,
         } = self;
 
-        // Wire live session events from the host into our broadcast hub for `SubscribeSession`.
+        // Subscribe to live events BEFORE wiring the host sink so initial `RunStarted` frames
+        // cannot be missed by the throttled channel live-progress bridge.
+        let progress_live_rx = state.live_events_tx.subscribe();
+        let (bridge_stop_handle, bridge_stop_signal) = AbortHandle::new();
+        let _bridge_stop_guard = AbortOnDrop(bridge_stop_handle.clone());
+        let progress_bridge_task = tokio::spawn(run_live_progress_bridge(
+            Arc::clone(&state),
+            progress_live_rx,
+            bridge_stop_signal,
+        ));
+
+        // Wire live session events from the host into our broadcast hub for `SubscribeSession`
+        // and the live-progress bridge.
         let tx_for_host = state.live_events_tx.clone();
         state.host.set_live_event_sink(Some(Arc::new(move |event| {
             let _ = tx_for_host.send(event);
@@ -542,10 +604,12 @@ impl BoundDaemonEngine {
             .dispatch_due(&state.channel_driver, pi_utils::time::unix_timestamp_ms())
             .await;
 
-        // 3. Tear down live host sessions and wait for IPC accept loop to finish.
+        // 3. Tear down live host sessions and wait for IPC accept loop and progress bridge to finish.
         state.host.set_live_event_sink(None);
+        bridge_stop_handle.abort();
         let host_shutdown_res = state.host.shutdown().await;
         let _ = ipc_accept_task.await;
+        let _ = progress_bridge_task.await;
 
         // 4. Unlink `daemon.sock` BEFORE releasing `daemon.lock`.
         drop(socket_cleanup);
@@ -1061,4 +1125,487 @@ fn resolve_approval_silently(
         resolution: Box::new(resolution),
         wake_receipt_id: None,
     })
+}
+
+const MAX_ASSISTANT_PREVIEW_CHARS: usize = 16_000;
+const MAX_RECENT_TOOL_CARDS: usize = 6;
+const BRIDGE_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct TrackedToolCard {
+    tool_call_id: String,
+    args_snippet: String,
+    card: Presentation,
+    running: bool,
+}
+
+struct TrackedRunProgress {
+    target: LiveProgressTarget,
+    started_at: Instant,
+    stage: RunProgressStage,
+    headline: Option<String>,
+    assistant_preview: String,
+    recent_tools: VecDeque<TrackedToolCard>,
+    latest_stream_event: Option<StreamEvent>,
+    total_tokens: u64,
+    interrupt_action_id: Option<String>,
+    interrupted: bool,
+    last_assistant_error: Option<String>,
+    dirty: bool,
+}
+
+impl TrackedRunProgress {
+    fn new(
+        session_id: &str,
+        thread: ThreadKey,
+        run_id: String,
+        external_message_id: Option<String>,
+    ) -> Self {
+        Self {
+            target: LiveProgressTarget {
+                thread,
+                external_message_id,
+                run_id,
+            },
+            started_at: Instant::now(),
+            stage: RunProgressStage::Starting,
+            headline: Some("Starting...".to_owned()),
+            assistant_preview: String::new(),
+            recent_tools: VecDeque::new(),
+            latest_stream_event: None,
+            total_tokens: 0,
+            interrupt_action_id: Some(session_id.to_owned()),
+            interrupted: false,
+            last_assistant_error: None,
+            dirty: true,
+        }
+    }
+
+    fn append_preview(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.assistant_preview.push_str(text);
+        let char_count = self.assistant_preview.chars().count();
+        if char_count > MAX_ASSISTANT_PREVIEW_CHARS {
+            let skip = char_count - MAX_ASSISTANT_PREVIEW_CHARS;
+            if let Some((byte_idx, _)) = self.assistant_preview.char_indices().nth(skip) {
+                let tail = self.assistant_preview[byte_idx..].to_owned();
+                self.assistant_preview = format!("…{tail}");
+            }
+        }
+    }
+
+    fn to_view(&self) -> RunProgressView {
+        RunProgressView {
+            stage: self.stage,
+            headline: self.headline.clone(),
+            assistant_preview: (!self.assistant_preview.is_empty())
+                .then(|| self.assistant_preview.clone()),
+            recent_tool_cards: self
+                .recent_tools
+                .iter()
+                .map(|entry| entry.card.clone())
+                .collect(),
+            latest_stream_event: self.latest_stream_event.clone(),
+            elapsed_ms: u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            total_tokens: self.total_tokens,
+            interrupt_action_id: self.interrupt_action_id.clone(),
+        }
+    }
+}
+
+async fn run_live_progress_bridge(
+    state: Arc<EngineSharedState>,
+    mut live_rx: broadcast::Receiver<DaemonLiveEvent>,
+    bridge_stop_signal: AbortSignal,
+) {
+    let mut active_runs: HashMap<String, TrackedRunProgress> = HashMap::new();
+    let period = state
+        .options
+        .progress_throttle_interval
+        .max(Duration::from_millis(10));
+    let mut throttle_interval = tokio::time::interval(period);
+    throttle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            () = bridge_stop_signal.wait() => {
+                break;
+            }
+            recv = live_rx.recv() => {
+                match recv {
+                    Ok(event) => {
+                        handle_live_progress_event(
+                            &state,
+                            &mut active_runs,
+                            event,
+                            bridge_stop_signal.child(),
+                        )
+                        .await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = throttle_interval.tick() => {
+                flush_dirty_runs(&state, &mut active_runs, bridge_stop_signal.child()).await;
+            }
+        }
+    }
+
+    // Drain any events already queued before stop so terminal transitions aren't dropped.
+    while let Ok(event) = live_rx.try_recv() {
+        let (_handle, signal) = AbortHandle::new();
+        let _ = tokio::time::timeout(
+            BRIDGE_SHUTDOWN_FLUSH_TIMEOUT,
+            handle_live_progress_event(&state, &mut active_runs, event, signal),
+        )
+        .await;
+    }
+
+    // Ensure no active run is left open on shutdown (closing any streaming progress cards).
+    for (_, mut run) in active_runs.drain() {
+        run.stage = RunProgressStage::Interrupted;
+        run.headline = Some("Interrupted".to_owned());
+        run.interrupt_action_id = None;
+        let (_handle, signal) = AbortHandle::new();
+        let _ = tokio::time::timeout(
+            BRIDGE_SHUTDOWN_FLUSH_TIMEOUT,
+            flush_run_progress(&state, &mut run, signal),
+        )
+        .await;
+    }
+}
+
+async fn handle_live_progress_event(
+    state: &EngineSharedState,
+    active_runs: &mut HashMap<String, TrackedRunProgress>,
+    event: DaemonLiveEvent,
+    signal: AbortSignal,
+) {
+    match event {
+        DaemonLiveEvent::RunStarted {
+            session_id,
+            claim_id,
+            thread,
+            reply_to_message_id,
+        } => {
+            let Some(target_thread) = thread.or_else(|| state.host.thread_for_session(&session_id))
+            else {
+                return;
+            };
+            let run_id = claim_id.unwrap_or_else(|| session_id.clone());
+            active_runs.insert(
+                session_id.clone(),
+                TrackedRunProgress::new(&session_id, target_thread, run_id, reply_to_message_id),
+            );
+        }
+        DaemonLiveEvent::TextDelta { session_id, delta } => {
+            let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
+                return;
+            };
+            run.append_preview(&delta);
+            run.stage = RunProgressStage::StreamingResponse;
+            run.headline = Some("Streaming response...".to_owned());
+            run.latest_stream_event = Some(StreamEvent::TextDelta {
+                content_index: 0,
+                delta,
+            });
+            run.dirty = true;
+        }
+        DaemonLiveEvent::MessageAdded {
+            session_id,
+            message,
+        } => {
+            let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
+                return;
+            };
+            if let Message::Assistant(assistant) = message.as_ref() {
+                run.total_tokens = run
+                    .total_tokens
+                    .saturating_add(assistant.usage.total_tokens);
+                if assistant.stop_reason == StopReason::Aborted {
+                    run.interrupted = true;
+                } else if assistant.stop_reason == StopReason::Error {
+                    run.last_assistant_error = assistant
+                        .error_message
+                        .clone()
+                        .or_else(|| Some("assistant error".to_owned()));
+                }
+                if run.assistant_preview.is_empty() {
+                    let fallback_text: String = assistant
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    run.append_preview(&fallback_text);
+                }
+                run.dirty = true;
+            }
+        }
+        DaemonLiveEvent::ToolStart {
+            session_id,
+            tool_call_id,
+            tool_name,
+            args_json,
+        } => {
+            let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
+                return;
+            };
+            let args_snippet = compact_snippet(&args_json, 120);
+            let card = build_running_tool_card(&tool_name, &args_snippet);
+            if let Some(existing) = run
+                .recent_tools
+                .iter_mut()
+                .find(|entry| entry.tool_call_id == tool_call_id)
+            {
+                existing.args_snippet = args_snippet;
+                existing.card = card;
+                existing.running = true;
+            } else {
+                if run.recent_tools.len() >= MAX_RECENT_TOOL_CARDS {
+                    run.recent_tools.pop_front();
+                }
+                run.recent_tools.push_back(TrackedToolCard {
+                    tool_call_id,
+                    args_snippet,
+                    card,
+                    running: true,
+                });
+            }
+            run.stage = RunProgressStage::ExecutingTools;
+            run.headline = Some(format!("Running {tool_name}..."));
+            run.dirty = true;
+        }
+        DaemonLiveEvent::ToolEnd {
+            session_id,
+            tool_call_id,
+            tool_name,
+            output_preview,
+            is_error,
+        } => {
+            let Some(run) = ensure_tracked_run(state, active_runs, &session_id, None) else {
+                return;
+            };
+            let output_snippet = compact_snippet(&output_preview, 240);
+            if let Some(existing) = run
+                .recent_tools
+                .iter_mut()
+                .find(|entry| entry.tool_call_id == tool_call_id)
+            {
+                existing.card = build_finished_tool_card(
+                    &tool_name,
+                    &existing.args_snippet,
+                    &output_snippet,
+                    is_error,
+                );
+                existing.running = false;
+            } else {
+                if run.recent_tools.len() >= MAX_RECENT_TOOL_CARDS {
+                    run.recent_tools.pop_front();
+                }
+                run.recent_tools.push_back(TrackedToolCard {
+                    tool_call_id,
+                    args_snippet: String::new(),
+                    card: build_finished_tool_card(&tool_name, "", &output_snippet, is_error),
+                    running: false,
+                });
+            }
+            if !run.recent_tools.iter().any(|entry| entry.running) {
+                run.stage = RunProgressStage::Thinking;
+                run.headline = Some("Thinking...".to_owned());
+            }
+            run.dirty = true;
+        }
+        DaemonLiveEvent::ApprovalRequested {
+            session_id,
+            approval,
+        } => {
+            let Some(run) =
+                ensure_tracked_run(state, active_runs, &session_id, approval.thread.clone())
+            else {
+                return;
+            };
+            run.stage = RunProgressStage::AwaitingApproval;
+            run.headline = Some(format!("Awaiting approval: {}", approval.summary));
+            run.interrupt_action_id = None;
+            run.dirty = true;
+            flush_run_progress(state, run, signal).await;
+        }
+        DaemonLiveEvent::ApprovalResolved { .. } => {}
+        DaemonLiveEvent::RunFinished {
+            session_id,
+            deferred_for_approval,
+            error,
+            ..
+        } => {
+            let Some(mut run) = active_runs.remove(&session_id) else {
+                return;
+            };
+            if deferred_for_approval {
+                if run.stage == RunProgressStage::AwaitingApproval && !run.dirty {
+                    return;
+                }
+                run.stage = RunProgressStage::AwaitingApproval;
+                if run.headline.is_none() {
+                    run.headline = Some("Awaiting approval".to_owned());
+                }
+            } else if run.interrupted || error.as_deref().is_some_and(is_interrupt_error) {
+                run.stage = RunProgressStage::Interrupted;
+                run.headline = error.or_else(|| Some("Interrupted".to_owned()));
+            } else if let Some(err_msg) = error.or_else(|| run.last_assistant_error.take()) {
+                run.stage = RunProgressStage::Failed;
+                run.headline = Some(err_msg);
+            } else {
+                run.stage = RunProgressStage::Completed;
+                run.headline = Some("Completed".to_owned());
+            }
+            run.interrupt_action_id = None;
+            flush_run_progress(state, &mut run, signal).await;
+        }
+    }
+}
+
+fn ensure_tracked_run<'a>(
+    state: &EngineSharedState,
+    active_runs: &'a mut HashMap<String, TrackedRunProgress>,
+    session_id: &str,
+    fallback_thread: Option<ThreadKey>,
+) -> Option<&'a mut TrackedRunProgress> {
+    if !active_runs.contains_key(session_id) {
+        let thread = fallback_thread.or_else(|| state.host.thread_for_session(session_id))?;
+        active_runs.insert(
+            session_id.to_owned(),
+            TrackedRunProgress::new(session_id, thread, session_id.to_owned(), None),
+        );
+    }
+    active_runs.get_mut(session_id)
+}
+
+async fn flush_dirty_runs(
+    state: &EngineSharedState,
+    active_runs: &mut HashMap<String, TrackedRunProgress>,
+    signal: AbortSignal,
+) {
+    for run in active_runs.values_mut() {
+        if run.dirty {
+            flush_run_progress(state, run, signal.child()).await;
+        }
+    }
+}
+
+async fn flush_run_progress(
+    state: &EngineSharedState,
+    run: &mut TrackedRunProgress,
+    signal: AbortSignal,
+) {
+    run.dirty = false;
+    let supports_live_progress = state
+        .channel_driver
+        .capabilities(&run.target.thread.channel_id)
+        .is_some_and(|caps| caps.live_progress);
+    if !supports_live_progress {
+        return;
+    }
+    let view = run.to_view();
+    let _ = state
+        .channel_driver
+        .update_live_progress(&run.target, &view, signal)
+        .await;
+}
+
+fn is_interrupt_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("interrupted")
+        || lower.contains("aborted")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+}
+
+fn compact_snippet(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let truncated: String = trimmed.chars().take(max_chars).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn build_tool_header(tool_name: &str, args_snippet: &str) -> ViewLine {
+    let mut spans = vec![ViewSpan::styled(
+        tool_name,
+        ViewStyle::semantic(SemanticColor::ToolTitle).bold(),
+    )];
+    if !args_snippet.is_empty() {
+        spans.push(ViewSpan::styled(
+            format!(" {args_snippet}"),
+            ViewStyle::semantic(SemanticColor::Muted),
+        ));
+    }
+    ViewLine::new(spans)
+}
+
+fn build_running_tool_card(tool_name: &str, args_snippet: &str) -> Presentation {
+    Presentation {
+        frame: FrameStyle::Plain,
+        icon: Some(StatusIcon::spinner(ViewStyle::semantic(
+            SemanticColor::Accent,
+        ))),
+        header: build_tool_header(tool_name, args_snippet),
+        body: Vec::new(),
+        footer: None,
+        collapsible: true,
+    }
+}
+
+fn build_finished_tool_card(
+    tool_name: &str,
+    args_snippet: &str,
+    output_snippet: &str,
+    is_error: bool,
+) -> Presentation {
+    let icon = if is_error {
+        StatusIcon::symbol("✗", ViewStyle::semantic(SemanticColor::Error))
+    } else {
+        StatusIcon::symbol("✓", ViewStyle::semantic(SemanticColor::Success))
+    };
+    let body = if output_snippet.is_empty() {
+        Vec::new()
+    } else {
+        vec![ViewBlock::Paragraph {
+            text: output_snippet.to_owned(),
+            style: ViewStyle::semantic(if is_error {
+                SemanticColor::Error
+            } else {
+                SemanticColor::ToolOutput
+            }),
+            max_lines: Some(3),
+            tail: false,
+        }]
+    };
+    Presentation {
+        frame: FrameStyle::Plain,
+        icon: Some(icon),
+        header: build_tool_header(tool_name, args_snippet),
+        body,
+        footer: None,
+        collapsible: true,
+    }
 }

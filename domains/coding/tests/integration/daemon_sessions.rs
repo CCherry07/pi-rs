@@ -2253,3 +2253,492 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
         "expected hard-Deny reason on reverse User -> Subagent warm wake, got: {final_req_str}"
     );
 }
+
+#[tokio::test]
+async fn inbound_image_attachments_reach_multimodal_provider_while_guest_strips_non_image_files() {
+    use base64::Engine as _;
+    use pi_plugin::channel::InboundAttachment;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let checkout_repo = root.join("checkout-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&checkout_repo);
+
+    let attachments_dir = agent_dir
+        .join("daemon")
+        .join("attachments")
+        .join("local-webhook")
+        .join("msg-1");
+    fs::create_dir_all(&attachments_dir).unwrap();
+
+    let png_bytes = pi_media::image::encode_rgba_png(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let png_path = attachments_dir.join("error-screen.png");
+    fs::write(&png_path, &png_bytes).unwrap();
+
+    let log_path = attachments_dir.join("stacktrace.log");
+    fs::write(&log_path, "ERROR NullPointerException at Checkout.rs:42\n").unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("Owner inspected the screenshot and stacktrace log."),
+        ScriptedTurn::Reply("Guest Oncall inspected the screenshot."),
+    ])
+    .await;
+
+    // Configure multimodal model supporting both text and image inputs.
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "test-model",
+                        "input": ["text", "image"],
+                        "contextWindow": 100000,
+                        "maxTokens": 1024
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{
+            "name": "checkout",
+            "primaryRoot": checkout_repo,
+            "default": true
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("local-webhook", "dm-owner-img");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
+        .unwrap();
+    pairing
+        .allow_oncall_group("local-webhook", "group-oncall-img", "checkout")
+        .unwrap();
+
+    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let live_events: Arc<Mutex<Vec<pi_daemon::DaemonLiveEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_events_sink = Arc::clone(&live_events);
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store.clone()).unwrap();
+    pi_daemon::DaemonSessionHost::set_live_event_sink(
+        &runner,
+        Some(Arc::new(move |event| {
+            live_events_sink.lock().unwrap().push(event);
+        })),
+    );
+
+    let shared_attachments = vec![
+        InboundAttachment {
+            name: "error-screen.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            uri_or_data: png_path.to_string_lossy().into_owned(),
+        },
+        InboundAttachment {
+            name: "stacktrace.log".to_owned(),
+            mime_type: Some("text/plain".to_owned()),
+            uri_or_data: log_path.to_string_lossy().into_owned(),
+        },
+    ];
+
+    // 1. Owner prompt with local PNG + local .log file.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Please check this screenshot and log".to_owned(),
+                    attachments: shared_attachments.clone(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_external_message_id("om_owner_img_1")
+            .with_dedupe_key("owner-img-1"),
+            2_000,
+        )
+        .unwrap();
+
+    // Verify SQLite `inbox_events` stores ONLY file paths (zero base64 / raw image payload).
+    let mut db_bytes = fs::read(store.path()).unwrap();
+    let wal_path = store.path().with_file_name("state.db-wal");
+    if wal_path.exists() {
+        db_bytes.extend_from_slice(&fs::read(&wal_path).unwrap());
+    }
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    assert!(
+        db_lossy.contains(&png_path.to_string_lossy().into_owned()),
+        "SQLite inbox_events must store the local PNG file path"
+    );
+    assert!(
+        !db_lossy.contains("data:image/png;base64") && !db_lossy.contains(&png_b64),
+        "SQLite inbox_events must never store raw image base64 bytes"
+    );
+
+    let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let claim1_json = serde_json::to_string(&claim1.envelopes).unwrap();
+    assert!(
+        claim1_json.contains(&png_path.to_string_lossy().into_owned())
+            && !claim1_json.contains(&png_b64),
+        "persisted inbox_events row must hold only local attachment path, got: {claim1_json}"
+    );
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert_eq!(
+        outcome1.assistant_text.as_deref(),
+        Some("Owner inspected the screenshot and stacktrace log.")
+    );
+
+    // Check `RunStarted` live event carried thread + reply_to_message_id.
+    {
+        let recorded = live_events.lock().unwrap();
+        let started = recorded.iter().find_map(|ev| match ev {
+            pi_daemon::DaemonLiveEvent::RunStarted {
+                thread,
+                reply_to_message_id,
+                ..
+            } => Some((thread.clone(), reply_to_message_id.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            started,
+            Some((Some(owner_dm.clone()), Some("om_owner_img_1".to_owned()))),
+            "RunStarted must propagate target thread and reply_to_message_id"
+        );
+    }
+
+    // Check Outbox auto-reply preserved `reply_to_message_id`.
+    let outbox_records = outbox.list_records().unwrap();
+    assert_eq!(
+        outbox_records[0].reply_to_message_id.as_deref(),
+        Some("om_owner_img_1")
+    );
+
+    // Check Owner OpenAI request contains both `data:image/png;base64,...` AND `.log` path hint.
+    let requests = provider.captured_requests();
+    assert_eq!(requests.len(), 1);
+    let owner_user_msg = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("owner user message present");
+    let owner_content = owner_user_msg["content"]
+        .as_array()
+        .expect("multimodal owner user message content must be an array");
+    let owner_has_png = owner_content.iter().any(|part| {
+        part["type"] == "image_url"
+            && part["image_url"]["url"]
+                .as_str()
+                .is_some_and(|u| u == format!("data:image/png;base64,{png_b64}"))
+    });
+    assert!(
+        owner_has_png,
+        "owner request must include data:image/png;base64 image_url block, got: {owner_content:?}"
+    );
+    let owner_text: String = owner_content
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        owner_text.contains(&log_path.to_string_lossy().into_owned()),
+        "owner prompt must retain non-image .log path hint, got: {owner_text}"
+    );
+
+    // 2. GuestOncall prompt in allowlisted group with the SAME PNG + .log file.
+    let guest_thread = ThreadKey::thread("local-webhook", "group-oncall-img", "root-img-1");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                guest_thread.clone(),
+                ChannelPrincipal::new("guest-charlie"),
+                InboundKind::Prompt {
+                    text: "Why is checkout failing?".to_owned(),
+                    attachments: shared_attachments,
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_external_message_id("om_guest_img_1")
+            .with_dedupe_key("guest-img-1"),
+            3_000,
+        )
+        .unwrap();
+
+    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
+    assert_eq!(
+        outcome2.assistant_text.as_deref(),
+        Some("Guest Oncall inspected the screenshot.")
+    );
+
+    let requests = provider.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let guest_user_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("guest user message present");
+    let guest_content = guest_user_msg["content"]
+        .as_array()
+        .expect("multimodal guest user message content must be an array");
+    let guest_has_png = guest_content.iter().any(|part| {
+        part["type"] == "image_url"
+            && part["image_url"]["url"]
+                .as_str()
+                .is_some_and(|u| u == format!("data:image/png;base64,{png_b64}"))
+    });
+    assert!(
+        guest_has_png,
+        "guest oncall request must include data:image/png;base64 image_url block, got: {guest_content:?}"
+    );
+    let guest_serialized = guest_user_msg.to_string();
+    assert!(
+        !guest_serialized.contains(&log_path.to_string_lossy().into_owned())
+            && !guest_serialized.contains("stacktrace.log"),
+        "guest oncall prompt must strip non-image local file paths, got: {guest_serialized}"
+    );
+}
+
+#[tokio::test]
+async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter_while_guest_is_denied()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let checkout_repo = root.join("checkout-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&checkout_repo);
+
+    // Pre-create sensitive `auth.json` inside `agent_dir` and use `Cargo.toml` outside `temp_dir`
+    // to prove both sensitive denylist and allowed_attachment_roots enforcement.
+    let daemon_attachments = agent_dir.join("daemon").join("attachments");
+    fs::create_dir_all(&daemon_attachments).unwrap();
+    let report_path = checkout_repo.join("src").join("lib.rs");
+    let auth_json_path = agent_dir.join("auth.json");
+    fs::write(
+        &auth_json_path,
+        r#"{"openai":{"type":"api_key","key":"secret-token"}}"#,
+    )
+    .unwrap();
+    let outside_root_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+
+    let provider = MockOpenAiServer::start(vec![
+        // Owner wake: enter workspace `checkout` (`read_only`), then send workspace file via `outbox_send` -> succeeds!
+        ScriptedTurn::ToolCalls(vec![(
+            "enter-1",
+            "workspace_enter",
+            json!({
+                "workspace": "checkout",
+                "mode": "read_only"
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "send-ws-file",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "title": "Workspace artifact",
+                "body": "Attached lib.rs from entered workspace.",
+                "attachments": [{
+                    "name": "lib.rs",
+                    "path": report_path.to_string_lossy()
+                }]
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "send-sensitive-auth",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "body": "Trying to exfiltrate auth.json",
+                "attachments": [{
+                    "name": "auth.json",
+                    "path": auth_json_path.to_string_lossy()
+                }]
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "send-outside-file",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "body": "Trying to exfiltrate outside file",
+                "attachments": [{
+                    "name": "Cargo.toml",
+                    "path": outside_root_file.to_string_lossy()
+                }]
+            }),
+        )]),
+        ScriptedTurn::Reply("Sent workspace artifact; sensitive and outside files denied."),
+        // GuestOncall wake: attempting `outbox_send` with a local file path -> hard denied!
+        ScriptedTurn::ToolCalls(vec![(
+            "guest-send-file",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "body": "Guest trying to attach workspace file",
+                "attachments": [{
+                    "name": "lib.rs",
+                    "path": report_path.to_string_lossy()
+                }]
+            }),
+        )]),
+        ScriptedTurn::Reply("Guest file attachment denied."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{
+            "name": "checkout",
+            "primaryRoot": checkout_repo,
+            "default": true
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("local-webhook", "dm-owner-outbox-att");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
+        .unwrap();
+    pairing
+        .allow_oncall_group("local-webhook", "group-oncall-outbox-att", "checkout")
+        .unwrap();
+
+    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+
+    // 1. Owner enters workspace mid-turn and attaches a workspace file via `outbox_send`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Enter checkout and send lib.rs".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_external_message_id("om_att_owner")
+            .with_dedupe_key("owner-outbox-att-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let _outcome1 = runner.execute_claim(claim1).await.unwrap();
+
+    let records = outbox.list_records().unwrap();
+    assert_eq!(
+        records.len(),
+        1,
+        "only valid workspace attachment should enqueue"
+    );
+    assert_eq!(records[0].attachments.len(), 1);
+    assert_eq!(records[0].attachments[0].name, "lib.rs");
+    assert_eq!(
+        records[0].reply_to_message_id.as_deref(),
+        Some("om_att_owner")
+    );
+
+    // Sensitive `auth.json` and outside-root `Cargo.toml` must both have been rejected.
+    let reqs = provider.captured_requests();
+    let sensitive_tool_res = reqs[3]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        sensitive_tool_res.contains("denied sensitive path"),
+        "auth.json must be denied by sensitive-path denylist, got: {sensitive_tool_res}"
+    );
+    let outside_tool_res = reqs[4]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        outside_tool_res.contains("outside allowed attachment roots"),
+        "outside file must be denied by allowed_attachment_roots, got: {outside_tool_res}"
+    );
+
+    // 2. GuestOncall cannot send any local file attachment.
+    let guest_thread = ThreadKey::thread("local-webhook", "group-oncall-outbox-att", "root-1");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                guest_thread,
+                ChannelPrincipal::new("guest-dave"),
+                InboundKind::Prompt {
+                    text: "Send lib.rs".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("guest-outbox-att-1"),
+            3_000,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+    let _outcome2 = runner.execute_claim(claim2).await.unwrap();
+
+    let all_records = outbox.list_records().unwrap();
+    assert!(
+        all_records
+            .iter()
+            .skip(1)
+            .all(|rec| rec.attachments.is_empty()),
+        "guest oncall must never enqueue local file attachments"
+    );
+}
