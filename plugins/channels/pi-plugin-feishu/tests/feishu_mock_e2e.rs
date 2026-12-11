@@ -245,6 +245,10 @@ fn pb_decode_bytes<'a>(input: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Str
 #[derive(Debug, Clone)]
 enum ScriptedTurn {
     ToolCalls(Vec<(&'static str, &'static str, Value)>),
+    ToolCallsAfterDelay {
+        delay: Duration,
+        calls: Vec<(&'static str, &'static str, Value)>,
+    },
     Reply(&'static str),
     StreamedReply {
         chunks: Vec<&'static str>,
@@ -288,7 +292,7 @@ impl MockOpenAiServer {
                                 .pop_front()
                                 .expect("unexpected extra LLM request in scripted Feishu E2E test")
                         };
-                        scripted_turn_response(turn)
+                        scripted_turn_response(turn).await
                     }
                 }
             }),
@@ -320,8 +324,14 @@ impl Drop for MockOpenAiServer {
     }
 }
 
-fn scripted_turn_response(turn: ScriptedTurn) -> Response {
+async fn scripted_turn_response(turn: ScriptedTurn) -> Response {
     match turn {
+        ScriptedTurn::ToolCallsAfterDelay { delay, calls } => {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Box::pin(scripted_turn_response(ScriptedTurn::ToolCalls(calls))).await
+        }
         ScriptedTurn::HttpError { status, body } => {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             (code, body.to_owned()).into_response()
@@ -456,24 +466,19 @@ struct CardKitCreateCall {
 
 #[derive(Debug, Clone)]
 struct CardKitElementUpdateCall {
-    card_id: String,
     element_id: String,
     content: String,
-    sequence: i32,
 }
 
 #[derive(Debug, Clone)]
 struct CardKitReplaceCall {
-    card_id: String,
     card_json: Value,
-    sequence: i32,
 }
 
 #[derive(Debug, Clone)]
 struct CardKitSettingsPatchCall {
     card_id: String,
     settings_json: Value,
-    sequence: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -556,6 +561,8 @@ struct MockFeishuState {
     cardkit_element_updates: Mutex<Vec<CardKitElementUpdateCall>>,
     cardkit_replaces: Mutex<Vec<CardKitReplaceCall>>,
     cardkit_settings_patches: Mutex<Vec<CardKitSettingsPatchCall>>,
+    /// Chronological arrival-order log of `(card_id, sequence)` across all CardKit mutations.
+    cardkit_sequence_log: Mutex<Vec<(String, i32)>>,
     im_sent_messages: Mutex<Vec<ImSentMessage>>,
     im_patched_messages: Mutex<Vec<ImPatchedMessage>>,
     im_history_items: Mutex<Vec<Value>>,
@@ -646,6 +653,7 @@ impl MockFeishuServer {
             cardkit_element_updates: Mutex::new(Vec::new()),
             cardkit_replaces: Mutex::new(Vec::new()),
             cardkit_settings_patches: Mutex::new(Vec::new()),
+            cardkit_sequence_log: Mutex::new(Vec::new()),
             im_sent_messages: Mutex::new(Vec::new()),
             im_patched_messages: Mutex::new(Vec::new()),
             im_history_items: Mutex::new(Vec::new()),
@@ -1125,14 +1133,17 @@ async fn handle_cardkit_element_update(
         .to_owned();
     let sequence = body.get("sequence").and_then(Value::as_i64).unwrap_or(0) as i32;
     state
+        .cardkit_sequence_log
+        .lock()
+        .unwrap()
+        .push((card_id, sequence));
+    state
         .cardkit_element_updates
         .lock()
         .unwrap()
         .push(CardKitElementUpdateCall {
-            card_id,
             element_id,
             content,
-            sequence,
         });
     state.rest_notify.notify_waiters();
     Json(json!({ "code": 0, "msg": "ok" })).into_response()
@@ -1154,14 +1165,15 @@ async fn handle_cardkit_replace(
         .unwrap_or(Value::Null);
     let sequence = body.get("sequence").and_then(Value::as_i64).unwrap_or(0) as i32;
     state
+        .cardkit_sequence_log
+        .lock()
+        .unwrap()
+        .push((card_id, sequence));
+    state
         .cardkit_replaces
         .lock()
         .unwrap()
-        .push(CardKitReplaceCall {
-            card_id,
-            card_json,
-            sequence,
-        });
+        .push(CardKitReplaceCall { card_json });
     state.rest_notify.notify_waiters();
     Json(json!({ "code": 0, "msg": "ok" })).into_response()
 }
@@ -1181,13 +1193,17 @@ async fn handle_cardkit_settings(
         .unwrap_or(Value::Null);
     let sequence = body.get("sequence").and_then(Value::as_i64).unwrap_or(0) as i32;
     state
+        .cardkit_sequence_log
+        .lock()
+        .unwrap()
+        .push((card_id.clone(), sequence));
+    state
         .cardkit_settings_patches
         .lock()
         .unwrap()
         .push(CardKitSettingsPatchCall {
             card_id,
             settings_json,
-            sequence,
         });
     state.rest_notify.notify_waiters();
     Json(json!({ "code": 0, "msg": "ok" })).into_response()
@@ -1700,6 +1716,51 @@ fn find_button_value_by_decision(value: &Value, target_decision: &str) -> Option
     }
 }
 
+fn find_interrupt_button_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some("button")
+                && let Some(behaviors) = map.get("behaviors").and_then(Value::as_array)
+            {
+                for b in behaviors {
+                    if b.get("type").and_then(Value::as_str) == Some("callback")
+                        && let Some(val) = b.get("value")
+                        && val.get("kind").and_then(Value::as_str) == Some("interrupt")
+                    {
+                        return Some(val.clone());
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_interrupt_button_value(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_interrupt_button_value),
+        _ => None,
+    }
+}
+
+fn json_contains_img_element(value: &Value, expected_img_key: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some("img")
+                && map.get("img_key").and_then(Value::as_str) == Some(expected_img_key)
+            {
+                return true;
+            }
+            map.values()
+                .any(|v| json_contains_img_element(v, expected_img_key))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_contains_img_element(v, expected_img_key)),
+        _ => false,
+    }
+}
+
 fn json_contains_tag(value: &Value, target_tag: &str) -> bool {
     match value {
         Value::Object(map) => {
@@ -2179,6 +2240,13 @@ async fn e2e_cardkit_streaming_progress_final_close_and_patch_auto_fallback() {
                 status: 400,
                 body: r#"{"error":{"message":"simulated invalid request error"}}"#,
             },
+            // Run 3: slow stream interrupted mid-flight via the progress card's `[⏹ 中断]` button ->
+            // streaming_mode MUST close immediately on Interrupted exit path!
+            ScriptedTurn::ToolCalls(vec![("ck-ls-3", "ls", json!({}))]),
+            ScriptedTurn::StreamedReply {
+                chunks: vec!["Long stream part 1... ", "never reached after interrupt"],
+                chunk_delay: Duration::from_secs(10),
+            },
         ])
         .await;
         write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
@@ -2260,31 +2328,34 @@ async fn e2e_cardkit_streaming_progress_final_close_and_patch_auto_fallback() {
                 "CardKit element updates must target progress_status/assistant_body with content: {updates:?}"
             );
 
-            // Verify strictly monotonically increasing sequence across all mutations for this card.
-            let mut seqs: Vec<i32> = updates
-                .iter()
-                .filter(|u| u.card_id == card_id)
-                .map(|u| u.sequence)
-                .collect();
+            // Verify strictly monotonically increasing sequence in exact arrival order (NO sorting!).
             let replaces = feishu.state.cardkit_replaces.lock().unwrap();
             let patches = feishu.state.cardkit_settings_patches.lock().unwrap();
             assert!(!replaces.is_empty());
             assert!(!patches.is_empty());
-            for r in replaces.iter().filter(|r| r.card_id == card_id) {
-                seqs.push(r.sequence);
-            }
             for p in patches.iter().filter(|p| p.card_id == card_id) {
-                seqs.push(p.sequence);
                 assert_eq!(
                     p.settings_json["config"]["streaming_mode"].as_bool(),
                     Some(false)
                 );
             }
-            seqs.sort_unstable();
-            for win in seqs.windows(2) {
+            let arrival_seqs: Vec<i32> = feishu
+                .state
+                .cardkit_sequence_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(cid, _)| cid == &card_id)
+                .map(|(_, seq)| *seq)
+                .collect();
+            assert!(
+                arrival_seqs.len() >= 3,
+                "expected element updates + replace + settings close in arrival log: {arrival_seqs:?}"
+            );
+            for win in arrival_seqs.windows(2) {
                 assert!(
                     win[1] > win[0],
-                    "CardKit sequences must be strictly monotonic without duplicates: {seqs:?}"
+                    "CardKit sequences must be strictly monotonic in arrival order: {arrival_seqs:?}"
                 );
             }
 
@@ -2328,6 +2399,114 @@ async fn e2e_cardkit_streaming_progress_final_close_and_patch_auto_fallback() {
                 })
             })
             .await;
+
+        // Trigger Run 3 (interrupted path): click `[⏹ 中断]` button on streaming card 3 while
+        // the 10-second stream is active -> run aborts immediately and closes `streaming_mode: false`!
+        feishu
+            .push_event(
+                "m_ck_interrupt",
+                p2p_text_event(
+                    "ev_ck_interrupt",
+                    "om_ck_interrupt",
+                    "oc_dm_ck",
+                    "ou_owner_ck",
+                    "Start a slow streamed run to interrupt",
+                    None,
+                ),
+            )
+            .await;
+
+        feishu
+            .wait_for_rest(Duration::from_secs(5), |st| {
+                let creates = st.cardkit_creates.lock().unwrap();
+                if creates.len() < 3 {
+                    return false;
+                }
+                let card3_id = &creates[2].card_id;
+                st.im_sent_messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.content.contains(card3_id))
+            })
+            .await;
+
+        let (card3_id, card3_msg_id, interrupt_value) = {
+            let creates = feishu.state.cardkit_creates.lock().unwrap();
+            let c3 = &creates[2];
+            assert_eq!(
+                c3.card_json["config"]["streaming_mode"].as_bool(),
+                Some(true)
+            );
+            let interrupt_val = find_interrupt_button_value(&c3.card_json)
+                .expect("streaming progress card 3 must include `[⏹ 中断]` callback button");
+            let msg_id = feishu
+                .state
+                .im_sent_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| m.content.contains(&c3.card_id))
+                .expect("sent message referencing card 3")
+                .message_id
+                .clone();
+            (c3.card_id.clone(), msg_id, interrupt_val)
+        };
+
+        let interrupt_started = Instant::now();
+        let interrupt_ack = feishu
+            .push_card_action(
+                "card_cb_interrupt_run3",
+                card_action_event(
+                    "ev_cb_interrupt_run3",
+                    "ou_owner_ck",
+                    "oc_dm_ck",
+                    &card3_msg_id,
+                    interrupt_value,
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(interrupt_ack.response_code, 200);
+        assert!(interrupt_ack.elapsed < Duration::from_secs(3));
+        assert_eq!(
+            interrupt_ack
+                .response_data
+                .as_ref()
+                .and_then(|d| d["toast"]["type"].as_str()),
+            Some("success"),
+            "owner interrupt button click should return success toast: {:?}",
+            interrupt_ack.response_data
+        );
+
+        feishu
+            .wait_for_rest(Duration::from_secs(5), |st| {
+                st.cardkit_settings_patches.lock().unwrap().iter().any(|p| {
+                    p.card_id == card3_id
+                        && p.settings_json["config"]["streaming_mode"].as_bool() == Some(false)
+                })
+            })
+            .await;
+        wait_until_inbox_idle(&ipc, 4, Duration::from_secs(5)).await;
+        assert!(
+            interrupt_started.elapsed() < Duration::from_secs(5),
+            "clicking `[⏹ 中断]` must abort the 10s stream promptly rather than waiting for completion"
+        );
+        let card3_arrival_seqs: Vec<i32> = feishu
+            .state
+            .cardkit_sequence_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(cid, _)| cid == &card3_id)
+            .map(|(_, seq)| *seq)
+            .collect();
+        for win in card3_arrival_seqs.windows(2) {
+            assert!(
+                win[1] > win[0],
+                "card 3 sequences must stay strictly monotonic in arrival order: {card3_arrival_seqs:?}"
+            );
+        }
 
         engine.stop_and_join().await.expect("clean daemon stop");
     }
@@ -2474,12 +2653,16 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
     let marker_path = daemon_home.join("card_approved.marker");
 
     let openai = MockOpenAiServer::start(vec![
-        // Approval 1: attempts unallowlisted bash -> deferred at 0 extra LLM turns!
-        ScriptedTurn::ToolCalls(vec![(
-            "feishu-appr-1",
-            "bash",
-            json!({ "command": "sh deploy.sh" }),
-        )]),
+        // Approval 1: 80ms delay lets the 20ms progress bridge create a live CardKit streaming card
+        // BEFORE unallowlisted `bash` suspends on `AwaitingApproval` -> verifies `streaming_mode: false` close!
+        ScriptedTurn::ToolCallsAfterDelay {
+            delay: Duration::from_millis(80),
+            calls: vec![(
+                "feishu-appr-1",
+                "bash",
+                json!({ "command": "sh deploy.sh" }),
+            )],
+        },
         // Resumes after owner Approve click -> consumes one-time ApprovalGrant & executes!
         ScriptedTurn::ToolCalls(vec![(
             "feishu-appr-1-run",
@@ -2495,6 +2678,14 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
         )]),
         // Resumes after owner Revise Form -> sees revise instruction and replies cleanly!
         ScriptedTurn::Reply("Understood revision: skipping push and running local checks."),
+        // Approval 3: attempts `rm -rf staging` -> deferred -> owner clicks Reject!
+        ScriptedTurn::ToolCalls(vec![(
+            "feishu-appr-3",
+            "bash",
+            json!({ "command": "rm -rf staging" }),
+        )]),
+        // Resumes after owner Reject click -> sees rejection notice and leaves staging untouched!
+        ScriptedTurn::Reply("Understood: staging tables left untouched after rejection."),
     ])
     .await;
     write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
@@ -2571,6 +2762,20 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
         "deferred run stops at 1 LLM turn"
     );
     assert!(!marker_path.exists());
+
+    // Verify `AwaitingApproval` exit path closed `streaming_mode: false` on the active CardKit card!
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            let creates = st.cardkit_creates.lock().unwrap();
+            let Some(first_card) = creates.first() else {
+                return false;
+            };
+            st.cardkit_settings_patches.lock().unwrap().iter().any(|p| {
+                p.card_id == first_card.card_id
+                    && p.settings_json["config"]["streaming_mode"].as_bool() == Some(false)
+            })
+        })
+        .await;
 
     // 2. Non-owner clicks Approve -> synchronous <3s warning toast WITHOUT `card` overwrite!
     let non_owner_ack = feishu
@@ -2743,6 +2948,95 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
         last_req_str.contains("Run tests first, do not push."),
         "revise form instruction must reach resumed LLM turn: {last_req_str}"
     );
+    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(5)).await;
+
+    // 5. Third approval: Owner clicks Reject button -> <3s locked card + resumed turn observes rejection!
+    feishu
+        .push_event(
+            "m_appr_3",
+            p2p_text_event(
+                "ev_appr_req_3",
+                "om_appr_req_3",
+                "oc_dm_appr",
+                "ou_owner_appr",
+                "Drop staging tables",
+                None,
+            ),
+        )
+        .await;
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.im_sent_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.msg_type == "interactive"
+                        && find_button_value_by_decision(&m.parsed_content(), "reject").is_some()
+                })
+                .count()
+                >= 3
+        })
+        .await;
+
+    let (appr3_msg_id, reject3_value) = {
+        let msgs = feishu.state.im_sent_messages.lock().unwrap();
+        let card_msg = msgs
+            .iter()
+            .rfind(|m| {
+                m.msg_type == "interactive"
+                    && find_button_value_by_decision(&m.parsed_content(), "reject").is_some()
+            })
+            .expect("approval card 3");
+        (
+            card_msg.message_id.clone(),
+            find_button_value_by_decision(&card_msg.parsed_content(), "reject").unwrap(),
+        )
+    };
+
+    let reject_ack = feishu
+        .push_card_action(
+            "card_cb_owner_reject",
+            card_action_event(
+                "ev_cb_owner_reject",
+                "ou_owner_appr",
+                "oc_dm_appr",
+                &appr3_msg_id,
+                reject3_value,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(reject_ack.response_code, 200);
+    assert!(reject_ack.elapsed < Duration::from_secs(3));
+    let reject_data = reject_ack.response_data.expect("reject card response JSON");
+    assert_eq!(reject_data["toast"]["type"].as_str(), Some("success"));
+    assert_eq!(reject_data["card"]["type"].as_str(), Some("raw"));
+    assert_eq!(reject_data["card"]["data"]["schema"].as_str(), Some("2.0"));
+    assert!(
+        !json_contains_tag(&reject_data["card"]["data"], "button")
+            && !json_contains_tag(&reject_data["card"]["data"], "form"),
+        "locked reject card must remove all interactive buttons/forms: {}",
+        reject_data["card"]["data"]
+    );
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Understood: staging tables left untouched after rejection.")
+        })
+        .await;
+    let reject_req_str = openai
+        .captured_requests()
+        .last()
+        .unwrap()
+        .to_string()
+        .to_ascii_lowercase();
+    assert!(
+        reject_req_str.contains("reject"),
+        "resumed LLM turn must observe owner rejection: {reject_req_str}"
+    );
+    assert_eq!(ipc.status().await.unwrap().pending_approvals, 0);
 
     engine.stop_and_join().await.expect("clean daemon stop");
 }
@@ -2783,11 +3077,15 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
     let ws_chart_path = checkout_repo.join("chart.png");
     let ws_report_path = checkout_repo.join("report.txt");
     let ws_dotenv_path = checkout_repo.join(".env");
+    let ws_ssh_dir = checkout_repo.join(".ssh");
+    let ws_ssh_key_path = ws_ssh_dir.join("id_rsa");
     let agent_auth_path = agent_dir.join("auth.json");
     let outside_cargo_toml = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     fs::write(&ws_chart_path, &png_red).unwrap();
     fs::write(&ws_report_path, "quarterly-metrics-report-v1\n").unwrap();
     fs::write(&ws_dotenv_path, "DB_PASSWORD=top_secret_dotenv\n").unwrap();
+    fs::create_dir_all(&ws_ssh_dir).unwrap();
+    fs::write(&ws_ssh_key_path, "PRIVATE_SSH_KEY_SENTINEL_NEVER_EXFIL\n").unwrap();
     fs::write(
         &agent_auth_path,
         r#"{"openai":{"type":"api_key","key":"secret-auth-key"}}"#,
@@ -2795,15 +3093,18 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
     .unwrap();
 
     let openai = MockOpenAiServer::start(vec![
-        // Turn 1: Inbound post multi-image fast download -> multimodal LLM reply
+        // Turn 0: Inbound post multi-image fast download -> multimodal LLM reply
         ScriptedTurn::Reply("Saw both red and blue screenshots."),
-        // Turn 2: Inbound slow image (>1.2s) -> async admit -> multimodal LLM reply
+        // Turn 1: Inbound slow image (>1.2s) -> async admit -> multimodal LLM reply
         ScriptedTurn::Reply("Saw delayed green screenshot."),
+        // Turn 2: Positive Owner inbound `file` attachment -> local staged path provided to Owner LLM
+        ScriptedTurn::Reply("Owner received staged report_in.log path."),
         // Turn 3: GuestOncall inbound image allowed
         ScriptedTurn::Reply("GuestOncall saw screenshot without file path."),
         // Turn 4: GuestOncall inbound non-image file stripped from prompt
         ScriptedTurn::Reply("GuestOncall did not receive local file path."),
-        // Turn 5..10: Owner enters `checkout`, sends valid image+file, tries `.env`, `auth.json`, outside file
+        // Turn 5..11: Owner (in thread `om_post_multi_1`) enters `checkout`, sends valid image+file,
+        // tries `.env`, `.ssh/id_rsa`, `auth.json`, and outside-workspace `Cargo.toml`
         ScriptedTurn::ToolCalls(vec![(
             "ws-enter-att",
             "workspace_enter",
@@ -2832,6 +3133,15 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             }),
         )]),
         ScriptedTurn::ToolCalls(vec![(
+            "outbox-deny-ssh",
+            "outbox_send",
+            json!({
+                "level": "urgent",
+                "body": "Attempt .ssh/id_rsa exfil",
+                "attachments": [{ "name": "id_rsa", "path": ws_ssh_key_path.to_string_lossy() }]
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
             "outbox-deny-auth",
             "outbox_send",
             json!({
@@ -2850,7 +3160,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             }),
         )]),
         ScriptedTurn::Reply("Sent valid workspace artifacts; blocked sensitive and outside paths."),
-        // Turn 10..11: GuestOncall attempting outbox_send local file -> hard denied
+        // Turn 12..13: GuestOncall attempting outbox_send local file -> hard denied
         ScriptedTurn::ToolCalls(vec![(
             "guest-outbox-deny",
             "outbox_send",
@@ -2861,16 +3171,16 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             }),
         )]),
         ScriptedTurn::Reply("Guest attachment upload rejected."),
-        // Turn 12..13: `channel_thread_context` tool reading historical Feishu messages
+        // Turn 14..15: `channel_thread_context` tool reading historical Feishu messages
         ScriptedTurn::ToolCalls(vec![(
             "read-ctx-1",
             "channel_thread_context",
             json!({ "limit": 5 }),
         )]),
         ScriptedTurn::Reply("Thread history loaded chronologically."),
-        // Turn 14: Post-failed-reload event on gen 1 (still alive!)
+        // Turn 16: Post-failed-reload event on gen 1 (still alive!)
         ScriptedTurn::Reply("Gen 1 stayed alive after failed reload."),
-        // Turn 15: Post-successful-reload event on gen 2 (zero duplicates!)
+        // Turn 17: Post-successful-reload event on gen 2 (zero duplicates!)
         ScriptedTurn::Reply("Gen 2 handled event cleanly without duplicates."),
     ])
     .await;
@@ -2889,6 +3199,12 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         png_green.clone(),
         "image/png",
         Duration::from_millis(1_800),
+    );
+    feishu.register_resource(
+        "file_key_owner_report",
+        b"OWNER_REPORT_CONTENTS_42\n".to_vec(),
+        "text/plain",
+        Duration::ZERO,
     );
     feishu.register_resource(
         "file_key_secret_log",
@@ -3076,7 +3392,67 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         "async-completed slow image download must still reach multimodal LLM"
     );
 
-    // --- AC #7c: GuestOncall inbound image allowed (via post with @Bot + image) ---
+    // --- AC #7c (positive): Owner inbound `file` attachment staged 0600 & path passed to Owner LLM ---
+    let owner_file_event = json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": "ev_owner_file",
+            "event_type": "im.message.receive_v1",
+            "create_time": "1730000011500"
+        },
+        "event": {
+            "sender": {
+                "sender_type": "user",
+                "sender_id": { "open_id": "ou_owner_att" }
+            },
+            "message": {
+                "message_id": "om_owner_file_1",
+                "chat_id": "oc_dm_att",
+                "chat_type": "p2p",
+                "message_type": "file",
+                "create_time": "1730000011500",
+                "content": json!({
+                    "file_key": "file_key_owner_report",
+                    "file_name": "report_in.log"
+                }).to_string()
+            }
+        }
+    });
+    let ack_owner_file = feishu.push_event("m_owner_file", owner_file_event).await;
+    assert_eq!(ack_owner_file.response_code, 200);
+    assert!(ack_owner_file.elapsed < Duration::from_secs(3));
+    wait_until_inbox_idle(&ipc, 3, Duration::from_secs(10)).await;
+
+    let staged_owner_file = agent_dir
+        .join("daemon")
+        .join("attachments")
+        .join(FEISHU_CHANNEL_ID)
+        .join("om_owner_file_1")
+        .join("report_in.log");
+    assert!(
+        staged_owner_file.is_file(),
+        "Owner inbound file must be staged at {staged_owner_file:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&staged_owner_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let req2_owner_file_str = openai.captured_requests()[2].to_string();
+    assert!(
+        req2_owner_file_str.contains("om_owner_file_1")
+            && req2_owner_file_str.contains("report_in.log"),
+        "Owner LLM request must receive the staged local file path: {req2_owner_file_str}"
+    );
+
+    // --- AC #7d: GuestOncall inbound image allowed (via post with @Bot + image) ---
     let guest_post_event = json!({
         "schema": "2.0",
         "header": {
@@ -3111,10 +3487,10 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         }
     });
     feishu.push_event("m_guest_img", guest_post_event).await;
-    wait_until_inbox_idle(&ipc, 3, Duration::from_secs(10)).await;
-    let req2_str = openai.captured_requests()[2].to_string();
+    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(10)).await;
+    let req3_str = openai.captured_requests()[3].to_string();
     assert!(
-        req2_str.contains(&format!("data:image/png;base64,{png_red_b64}")),
+        req3_str.contains(&format!("data:image/png;base64,{png_red_b64}")),
         "GuestOncall must allow staged inbound images for vision inspection"
     );
 
@@ -3150,14 +3526,14 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         }
     });
     feishu.push_event("m_guest_file", guest_file_event).await;
-    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(10)).await;
-    let req3_str = openai.captured_requests()[3].to_string();
+    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(10)).await;
+    let req4_str = openai.captured_requests()[4].to_string();
     assert!(
-        !req3_str.contains("secret.log") && !req3_str.contains("om_guest_file_1"),
-        "GuestOncall must strip non-image local file paths from LLM prompt: {req3_str}"
+        !req4_str.contains("secret.log") && !req4_str.contains("om_guest_file_1"),
+        "GuestOncall must strip non-image local file paths from LLM prompt: {req4_str}"
     );
 
-    // --- AC #8: Outbound image (`POST /im/v1/images` -> card `img`) + file (`POST /im/v1/files` -> `file` msg) + security fence ---
+    // --- AC #8: Threaded outbound image (`POST /im/v1/images` -> card `img`) + follow-up `file` (`reply_in_thread: true`) + security fence ---
     feishu
         .push_event(
             "m_outbound_att",
@@ -3167,22 +3543,20 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
                 "oc_dm_att",
                 "ou_owner_att",
                 "Enter checkout and send artifacts",
-                None,
+                Some("om_post_multi_1"),
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 6, Duration::from_secs(10)).await;
 
     feishu
         .wait_for_rest(Duration::from_secs(5), |st| {
             !st.uploaded_images.lock().unwrap().is_empty()
                 && !st.uploaded_files.lock().unwrap().is_empty()
-                && st
-                    .im_sent_messages
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.msg_type == "file" && m.content.contains("file_v3_mock_1"))
+                && st.im_sent_messages.lock().unwrap().iter().any(|m| {
+                    m.msg_type == "file"
+                        && m.parsed_content()["file_key"].as_str() == Some("file_v3_mock_1")
+                })
         })
         .await;
 
@@ -3211,23 +3585,37 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         let file_body = String::from_utf8_lossy(&files[0].body_bytes);
         assert!(file_body.contains("quarterly-metrics-report-v1"));
         assert!(!file_body.contains("top_secret_dotenv"));
+        assert!(!file_body.contains("PRIVATE_SSH_KEY_SENTINEL_NEVER_EXFIL"));
         assert!(!file_body.contains("secret-auth-key"));
 
         let msgs = feishu.state.im_sent_messages.lock().unwrap();
-        let has_embedded_img_card = msgs.iter().any(|m| {
+        let has_structured_threaded_img_card = msgs.iter().any(|m| {
             m.msg_type == "interactive"
-                && m.content.contains("img_v3_mock_1")
+                && m.reply_to.as_deref() == Some("om_post_multi_1")
+                && m.reply_in_thread == Some(true)
+                && json_contains_img_element(&m.parsed_content(), "img_v3_mock_1")
                 && m.content.contains("Attached chart and metrics report.")
         });
         assert!(
-            has_embedded_img_card,
-            "uploaded image_key must be embedded as `img` element inside the reply card"
+            has_structured_threaded_img_card,
+            "uploaded image_key must be embedded as structured `tag: \"img\"` inside the threaded reply card"
+        );
+
+        let has_threaded_file_followup = msgs.iter().any(|m| {
+            m.msg_type == "file"
+                && m.reply_to.as_deref() == Some("om_post_multi_1")
+                && m.reply_in_thread == Some(true)
+                && m.parsed_content()["file_key"].as_str() == Some("file_v3_mock_1")
+        });
+        assert!(
+            has_threaded_file_followup,
+            "follow-up file message must target reply_to=om_post_multi_1 with reply_in_thread=true and file_key=file_v3_mock_1"
         );
     }
 
-    // Verify tool results returned to LLM rejected `.env`, `auth.json`, and outside `Cargo.toml`.
+    // Verify tool results returned to LLM rejected `.env`, `.ssh/id_rsa`, `auth.json`, and outside `Cargo.toml`.
     let reqs_after_owner_outbox = openai.captured_requests();
-    let dotenv_res = reqs_after_owner_outbox[7]["messages"]
+    let dotenv_res = reqs_after_owner_outbox[8]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3237,7 +3625,17 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         dotenv_res.contains("denied sensitive path"),
         ".env must be blocked by sensitive denylist: {dotenv_res}"
     );
-    let auth_res = reqs_after_owner_outbox[8]["messages"]
+    let ssh_res = reqs_after_owner_outbox[9]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        ssh_res.contains("denied sensitive path"),
+        ".ssh/id_rsa must be blocked by sensitive denylist: {ssh_res}"
+    );
+    let auth_res = reqs_after_owner_outbox[10]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3247,7 +3645,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         auth_res.contains("denied sensitive path"),
         "auth.json must be blocked by sensitive denylist: {auth_res}"
     );
-    let outside_res = reqs_after_owner_outbox[9]["messages"]
+    let outside_res = reqs_after_owner_outbox[11]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3278,8 +3676,8 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 6, Duration::from_secs(10)).await;
-    let guest_outbox_res = openai.captured_requests()[11]["messages"]
+    wait_until_inbox_idle(&ipc, 7, Duration::from_secs(10)).await;
+    let guest_outbox_res = openai.captured_requests()[13]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3310,12 +3708,12 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 7, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 8, Duration::from_secs(10)).await;
     assert!(
         !feishu.state.im_history_queries.lock().unwrap().is_empty(),
         "channel_thread_context must query GET /open-apis/im/v1/messages"
     );
-    let ctx_tool_result = openai.captured_requests()[13]["messages"]
+    let ctx_tool_result = openai.captured_requests()[15]["messages"]
         .as_array()
         .unwrap()
         .last()
@@ -3368,7 +3766,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 8, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 9, Duration::from_secs(10)).await;
 
     // Now supply valid gen 2 options -> reload drains & closes gen 1 WS, opens gen 2 WS cleanly!
     *reload_source.lock().unwrap() = Ok(initial_opts);
@@ -3402,7 +3800,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
             ),
         )
         .await;
-    wait_until_inbox_idle(&ipc, 9, Duration::from_secs(10)).await;
+    wait_until_inbox_idle(&ipc, 10, Duration::from_secs(10)).await;
     assert_eq!(
         openai.request_count(),
         reqs_before_gen2_event + 1,

@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
 use pi_plugin::channel::{
     ApprovalAction, ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal,
-    ChannelRuntimeContext, InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink,
-    LiveProgressTarget, OutboundLevel, ReplyPolicy, RunProgressStage, RunProgressView, ThreadKey,
+    ChannelRuntimeContext, ControlAction, InboundEnvelope, InboundKind, InboxAdmitError,
+    InboxReceipt, InboxSink, LiveProgressTarget, OutboundLevel, ReplyPolicy, RunProgressStage,
+    RunProgressView, ThreadKey,
 };
 use pi_plugin::{
     AbortHandle, AbortSignal, FrameStyle, PrepareContext, Presentation, SemanticColor, StatusIcon,
@@ -155,6 +156,7 @@ impl Default for DaemonEngineOptions {
 struct NotifyingInboxSink {
     inbox: DurableInbox,
     outbox: DurableOutbox,
+    host: Arc<dyn DaemonSessionHost>,
     wake_notify: Arc<Notify>,
 }
 
@@ -168,6 +170,13 @@ impl InboxSink for NotifyingInboxSink {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
+        let interrupt_thread_target = matches!(
+            envelope.kind,
+            InboundKind::Control {
+                action: ControlAction::Interrupt
+            }
+        )
+        .then(|| envelope.thread.to_string());
         let outcome = match DurableInbox::admit(&self.inbox, envelope, now_ms) {
             Ok(outcome) => outcome,
             Err(DaemonError::InvalidInput(message)) => {
@@ -175,6 +184,13 @@ impl InboxSink for NotifyingInboxSink {
             }
             Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
         };
+        if let Some(target) = interrupt_thread_target
+            && matches!(outcome, AdmitOutcome::Queued { .. })
+        {
+            // Abort any active in-flight run on this thread immediately instead of waiting
+            // behind the per-thread claim lock in `DurableInbox`.
+            let _ = self.host.interrupt_session(&target).await;
+        }
         if let AdmitOutcome::Paired {
             ref channel_id,
             ref owner_user_id,
@@ -242,6 +258,7 @@ impl EngineSharedState {
         let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink {
             inbox: self.inbox.clone(),
             outbox: self.outbox.clone(),
+            host: Arc::clone(&self.host),
             wake_notify: Arc::clone(&self.wake_notify),
         });
         ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone())
