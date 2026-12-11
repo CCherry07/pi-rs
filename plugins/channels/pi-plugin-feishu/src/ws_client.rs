@@ -292,7 +292,14 @@ where
         tokio::select! {
             _ = cancel.wait() => {
                 drop(out_tx);
-                drain_and_close(&mut ws_sink, &mut out_rx, &mut in_flight).await;
+                drain_and_close(
+                    &mut ws_sink,
+                    None,
+                    &mut out_rx,
+                    &mut in_flight,
+                    CANCEL_DRAIN_TIMEOUT,
+                )
+                .await;
                 return SessionExit::Cancelled;
             }
             () = stale_sleep => {
@@ -312,9 +319,16 @@ where
                 {
                     SendOutcome::Sent => {}
                     SendOutcome::Failed => return SessionExit::Reconnect,
-                    SendOutcome::Cancelled => {
+                    SendOutcome::Cancelled { .. } => {
                         drop(out_tx);
-                        drain_and_close(&mut ws_sink, &mut out_rx, &mut in_flight).await;
+                        drain_and_close(
+                            &mut ws_sink,
+                            None,
+                            &mut out_rx,
+                            &mut in_flight,
+                            CANCEL_DRAIN_TIMEOUT,
+                        )
+                        .await;
                         return SessionExit::Cancelled;
                     }
                 }
@@ -324,9 +338,16 @@ where
                 match send_ws_or_cancel(&mut ws_sink, outgoing, WS_SEND_TIMEOUT, cancel).await {
                     SendOutcome::Sent => {}
                     SendOutcome::Failed => return SessionExit::Reconnect,
-                    SendOutcome::Cancelled => {
+                    SendOutcome::Cancelled { unsent } => {
                         drop(out_tx);
-                        drain_and_close(&mut ws_sink, &mut out_rx, &mut in_flight).await;
+                        drain_and_close(
+                            &mut ws_sink,
+                            unsent,
+                            &mut out_rx,
+                            &mut in_flight,
+                            CANCEL_DRAIN_TIMEOUT,
+                        )
+                        .await;
                         return SessionExit::Cancelled;
                     }
                 }
@@ -365,9 +386,16 @@ where
                                         {
                                             SendOutcome::Sent => {}
                                             SendOutcome::Failed => return SessionExit::Reconnect,
-                                            SendOutcome::Cancelled => {
+                                            SendOutcome::Cancelled { .. } => {
                                                 drop(out_tx);
-                                                drain_and_close(&mut ws_sink, &mut out_rx, &mut in_flight).await;
+                                                drain_and_close(
+                                                    &mut ws_sink,
+                                                    None,
+                                                    &mut out_rx,
+                                                    &mut in_flight,
+                                                    CANCEL_DRAIN_TIMEOUT,
+                                                )
+                                                .await;
                                                 return SessionExit::Cancelled;
                                             }
                                         }
@@ -452,9 +480,16 @@ where
                         {
                             SendOutcome::Sent => {}
                             SendOutcome::Failed => return SessionExit::Reconnect,
-                            SendOutcome::Cancelled => {
+                            SendOutcome::Cancelled { .. } => {
                                 drop(out_tx);
-                                drain_and_close(&mut ws_sink, &mut out_rx, &mut in_flight).await;
+                                drain_and_close(
+                                    &mut ws_sink,
+                                    None,
+                                    &mut out_rx,
+                                    &mut in_flight,
+                                    CANCEL_DRAIN_TIMEOUT,
+                                )
+                                .await;
                                 return SessionExit::Cancelled;
                             }
                         }
@@ -473,7 +508,11 @@ where
 enum SendOutcome {
     Sent,
     Failed,
-    Cancelled,
+    /// Cancelled before `start_send` consumed the item (`Some(msg)` must still be sent)
+    /// or during `flush` after `start_send` buffered it (`None`; sink must be flushed).
+    Cancelled {
+        unsent: Option<WsMessage>,
+    },
 }
 
 async fn send_ws_message<S>(ws_sink: &mut S, msg: WsMessage, timeout: Duration) -> bool
@@ -495,44 +534,107 @@ async fn send_ws_or_cancel<S>(
 where
     S: futures::Sink<WsMessage> + Unpin,
 {
-    tokio::select! {
-        _ = cancel.wait() => SendOutcome::Cancelled,
-        sent = send_ws_message(ws_sink, msg, timeout) => {
-            if sent {
-                SendOutcome::Sent
-            } else {
-                SendOutcome::Failed
-            }
+    if cancel.is_aborted() {
+        return SendOutcome::Cancelled { unsent: Some(msg) };
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let ready = tokio::select! {
+        biased;
+        _ = cancel.wait() => {
+            return SendOutcome::Cancelled { unsent: Some(msg) };
         }
+        res = tokio::time::timeout_at(
+            deadline,
+            futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *ws_sink).poll_ready(cx)),
+        ) => res,
+    };
+    match ready {
+        Ok(Ok(())) => {}
+        _ => return SendOutcome::Failed,
+    }
+
+    if std::pin::Pin::new(&mut *ws_sink).start_send(msg).is_err() {
+        return SendOutcome::Failed;
+    }
+
+    let flushed = tokio::select! {
+        biased;
+        _ = cancel.wait() => {
+            return SendOutcome::Cancelled { unsent: None };
+        }
+        res = tokio::time::timeout_at(deadline, ws_sink.flush()) => res,
+    };
+    match flushed {
+        Ok(Ok(())) => SendOutcome::Sent,
+        _ => SendOutcome::Failed,
     }
 }
 
 async fn drain_and_close<S>(
     ws_sink: &mut S,
+    pending_outgoing: Option<WsMessage>,
     out_rx: &mut mpsc::Receiver<WsMessage>,
     in_flight: &mut JoinSet<()>,
+    drain_timeout: Duration,
 ) where
     S: futures::Sink<WsMessage> + Unpin,
 {
-    let drain_deadline = tokio::time::Instant::now() + CANCEL_DRAIN_TIMEOUT;
-    loop {
-        let sleep = tokio::time::sleep_until(drain_deadline);
-        tokio::select! {
-            () = sleep => break,
-            msg = out_rx.recv() => {
-                match msg {
-                    Some(message) => {
-                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.send(message)).await;
-                    }
-                    None => break,
-                }
-            }
-            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout;
+    let mut sink_healthy = true;
+
+    if let Some(message) = pending_outgoing {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || !send_ws_message(ws_sink, message, remaining).await {
+            sink_healthy = false;
+        }
+    } else {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero()
+            || !matches!(
+                tokio::time::timeout(remaining, ws_sink.flush()).await,
+                Ok(Ok(()))
+            )
+        {
+            sink_healthy = false;
         }
     }
+
+    if sink_healthy {
+        loop {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let sleep = tokio::time::sleep_until(drain_deadline);
+            tokio::select! {
+                biased;
+                () = sleep => break,
+                msg = out_rx.recv() => {
+                    match msg {
+                        Some(message) => {
+                            let send_budget = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if send_budget.is_zero()
+                                || !send_ws_message(ws_sink, message, send_budget).await
+                            {
+                                sink_healthy = false;
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+            }
+        }
+    }
+
     in_flight.abort_all();
-    let _ = send_ws_message(ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
-    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
+    if sink_healthy {
+        let _ = send_ws_message(ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
+    }
 }
 
 async fn fetch_ws_endpoint(
@@ -1148,5 +1250,310 @@ mod tests {
         assert_eq!(parsed_event["event"]["text"], "hello");
         assert_eq!(seen[1].0, MESSAGE_TYPE_CARD);
         assert_eq!(seen[2].0, MESSAGE_TYPE_EVENT);
+    }
+
+    struct MockTestSink {
+        mode: MockSinkMode,
+        buffered: Vec<WsMessage>,
+        flushed: Vec<WsMessage>,
+        poll_attempts: Arc<AtomicUsize>,
+    }
+
+    enum MockSinkMode {
+        Healthy,
+        AlwaysError,
+        AlwaysPending,
+        StallAfterFlushes(usize),
+        BlockReadyUntil(Arc<AtomicBool>),
+        BlockFlushUntil(Arc<AtomicBool>),
+    }
+
+    impl MockTestSink {
+        fn new(mode: MockSinkMode) -> Self {
+            Self {
+                mode,
+                buffered: Vec::new(),
+                flushed: Vec::new(),
+                poll_attempts: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl futures::Sink<WsMessage> for MockTestSink {
+        type Error = &'static str;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_attempts.fetch_add(1, Ordering::SeqCst);
+            match &self.mode {
+                MockSinkMode::Healthy | MockSinkMode::BlockFlushUntil(_) => {
+                    std::task::Poll::Ready(Ok(()))
+                }
+                MockSinkMode::StallAfterFlushes(limit) => {
+                    if self.flushed.len() < *limit {
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+                MockSinkMode::AlwaysError => std::task::Poll::Ready(Err("sink broken")),
+                MockSinkMode::AlwaysPending => std::task::Poll::Pending,
+                MockSinkMode::BlockReadyUntil(flag) => {
+                    if flag.load(Ordering::SeqCst) {
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: WsMessage,
+        ) -> Result<(), Self::Error> {
+            self.buffered.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_attempts.fetch_add(1, Ordering::SeqCst);
+            match &self.mode {
+                MockSinkMode::Healthy | MockSinkMode::BlockReadyUntil(_) => {
+                    let drained = std::mem::take(&mut self.buffered);
+                    self.flushed.extend(drained);
+                    std::task::Poll::Ready(Ok(()))
+                }
+                MockSinkMode::StallAfterFlushes(limit) => {
+                    if self.flushed.len() < *limit || self.buffered.is_empty() {
+                        let drained = std::mem::take(&mut self.buffered);
+                        self.flushed.extend(drained);
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+                MockSinkMode::AlwaysError => std::task::Poll::Ready(Err("sink broken")),
+                MockSinkMode::AlwaysPending => std::task::Poll::Pending,
+                MockSinkMode::BlockFlushUntil(flag) => {
+                    if flag.load(Ordering::SeqCst) {
+                        let drained = std::mem::take(&mut self.buffered);
+                        self.flushed.extend(drained);
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_and_close_flushes_popped_ack_before_close_and_strictly_bounds_stalled_or_broken_sinks()
+     {
+        // Case A: Pre-aborted cancel on a popped ACK preserves it and flushes [ack1, ack2, Close].
+        {
+            let (abort_handle, cancel) = AbortHandle::new();
+            abort_handle.abort();
+            let mut sink = MockTestSink::new(MockSinkMode::Healthy);
+            let ack1 = WsMessage::Binary(b"ack-1".to_vec().into());
+            let ack2 = WsMessage::Binary(b"ack-2".to_vec().into());
+
+            let outcome =
+                send_ws_or_cancel(&mut sink, ack1.clone(), WS_SEND_TIMEOUT, &cancel).await;
+            let unsent = match outcome {
+                SendOutcome::Cancelled { unsent } => unsent,
+                _ => panic!("expected Cancelled outcome with preserved unsent ACK"),
+            };
+            assert_eq!(unsent.as_ref(), Some(&ack1));
+
+            let (tx, mut rx) = mpsc::channel(4);
+            tx.send(ack2.clone()).await.unwrap();
+            drop(tx);
+            let mut in_flight = JoinSet::new();
+            drain_and_close(
+                &mut sink,
+                unsent,
+                &mut rx,
+                &mut in_flight,
+                Duration::from_millis(500),
+            )
+            .await;
+
+            assert_eq!(sink.flushed, vec![ack1, ack2, WsMessage::Close(None)]);
+        }
+
+        // Case B: Cancel while `poll_ready` is pending preserves `unsent` without dropping.
+        {
+            let (abort_handle, cancel) = AbortHandle::new();
+            let ready_gate = Arc::new(AtomicBool::new(false));
+            let mut sink =
+                MockTestSink::new(MockSinkMode::BlockReadyUntil(Arc::clone(&ready_gate)));
+            let ack = WsMessage::Binary(b"ack-backpressured".to_vec().into());
+
+            let abort_clone = abort_handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                abort_clone.abort();
+            });
+
+            let outcome = send_ws_or_cancel(&mut sink, ack.clone(), WS_SEND_TIMEOUT, &cancel).await;
+            let unsent = match outcome {
+                SendOutcome::Cancelled { unsent } => unsent,
+                _ => panic!("expected Cancelled outcome while poll_ready pending"),
+            };
+            assert_eq!(unsent.as_ref(), Some(&ack));
+
+            ready_gate.store(true, Ordering::SeqCst);
+            let (_tx, mut rx) = mpsc::channel(1);
+            drop(_tx);
+            let mut in_flight = JoinSet::new();
+            drain_and_close(
+                &mut sink,
+                unsent,
+                &mut rx,
+                &mut in_flight,
+                Duration::from_millis(500),
+            )
+            .await;
+            assert_eq!(sink.flushed, vec![ack, WsMessage::Close(None)]);
+        }
+
+        // Case C: Cancel mid-flush after `start_send` returns `unsent: None` and flushes once without duplicating.
+        {
+            let (abort_handle, cancel) = AbortHandle::new();
+            let flush_gate = Arc::new(AtomicBool::new(false));
+            let mut sink =
+                MockTestSink::new(MockSinkMode::BlockFlushUntil(Arc::clone(&flush_gate)));
+            let ack = WsMessage::Binary(b"ack-buffered".to_vec().into());
+
+            let abort_clone = abort_handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                abort_clone.abort();
+            });
+
+            let outcome = send_ws_or_cancel(&mut sink, ack.clone(), WS_SEND_TIMEOUT, &cancel).await;
+            let unsent = match outcome {
+                SendOutcome::Cancelled { unsent } => unsent,
+                _ => panic!("expected Cancelled outcome during flush"),
+            };
+            assert!(
+                unsent.is_none(),
+                "item already buffered in sink must not be duplicated"
+            );
+
+            flush_gate.store(true, Ordering::SeqCst);
+            let (_tx, mut rx) = mpsc::channel(1);
+            drop(_tx);
+            let mut in_flight = JoinSet::new();
+            drain_and_close(
+                &mut sink,
+                unsent,
+                &mut rx,
+                &mut in_flight,
+                Duration::from_millis(500),
+            )
+            .await;
+            assert_eq!(sink.flushed, vec![ack, WsMessage::Close(None)]);
+        }
+
+        // Case D: Broken sink with 10 queued messages breaks immediately on first error.
+        {
+            let mut sink = MockTestSink::new(MockSinkMode::AlwaysError);
+            let (tx, mut rx) = mpsc::channel(16);
+            for idx in 0..10 {
+                tx.send(WsMessage::Binary(format!("msg-{idx}").into_bytes().into()))
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            let mut in_flight = JoinSet::new();
+            let started = Instant::now();
+            drain_and_close(
+                &mut sink,
+                Some(WsMessage::Binary(b"popped".to_vec().into())),
+                &mut rx,
+                &mut in_flight,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "broken sink must abort drain immediately, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                sink.poll_attempts.load(Ordering::SeqCst),
+                1,
+                "broken sink must stop after first send failure instead of iterating queue"
+            );
+        }
+
+        // Case E: Stalled sink with queued messages stays strictly bounded by `drain_timeout`.
+        {
+            let mut sink = MockTestSink::new(MockSinkMode::AlwaysPending);
+            let (tx, mut rx) = mpsc::channel(8);
+            for idx in 0..5 {
+                tx.send(WsMessage::Binary(
+                    format!("stalled-{idx}").into_bytes().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let mut in_flight = JoinSet::new();
+            let drain_timeout = Duration::from_millis(120);
+            let started = Instant::now();
+            drain_and_close(
+                &mut sink,
+                Some(WsMessage::Binary(b"stalled-popped".to_vec().into())),
+                &mut rx,
+                &mut in_flight,
+                drain_timeout,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= drain_timeout && elapsed < Duration::from_millis(400),
+                "stalled sink must terminate strictly at drain_timeout ({drain_timeout:?}), took {elapsed:?}"
+            );
+        }
+
+        // Case F: Sink accepts 1st queued ACK then stalls inside drain loop -> stays bounded by `drain_timeout`.
+        {
+            let mut sink = MockTestSink::new(MockSinkMode::StallAfterFlushes(1));
+            let (tx, mut rx) = mpsc::channel(8);
+            for idx in 0..5 {
+                tx.send(WsMessage::Binary(
+                    format!("loop-stalled-{idx}").into_bytes().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let mut in_flight = JoinSet::new();
+            let drain_timeout = Duration::from_millis(120);
+            let started = Instant::now();
+            drain_and_close(&mut sink, None, &mut rx, &mut in_flight, drain_timeout).await;
+            let elapsed = started.elapsed();
+            assert_eq!(sink.flushed.len(), 1);
+            assert!(
+                elapsed >= drain_timeout && elapsed < Duration::from_millis(400),
+                "mid-loop stalled sink must terminate strictly at drain_timeout ({drain_timeout:?}), took {elapsed:?}"
+            );
+        }
     }
 }

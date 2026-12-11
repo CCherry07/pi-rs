@@ -201,9 +201,20 @@ impl Pbbp2Frame {
     pub(crate) fn set_header(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
-        if let Some(existing) = self.headers.iter_mut().find(|header| header.key == key) {
-            existing.value = value;
-        } else {
+        let mut updated = false;
+        self.headers.retain_mut(|header| {
+            if header.key != key {
+                return true;
+            }
+            if !updated {
+                header.value = value.clone();
+                updated = true;
+                true
+            } else {
+                false
+            }
+        });
+        if !updated {
             self.headers.push(Pbbp2Header { key, value });
         }
     }
@@ -528,6 +539,71 @@ mod tests {
 
         // Truncated wire buffer returns error instead of panicking.
         assert!(Pbbp2Frame::decode(&encoded[..encoded.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn set_header_deduplicates_duplicate_keys_and_matches_header_lookup() {
+        let mut frame = Pbbp2Frame {
+            seq_id: 7,
+            log_id: 9,
+            service: 42,
+            method: FRAME_METHOD_DATA,
+            headers: vec![
+                Pbbp2Header {
+                    key: HEADER_TYPE.to_owned(),
+                    value: MESSAGE_TYPE_EVENT.to_owned(),
+                },
+                Pbbp2Header {
+                    key: HEADER_MESSAGE_ID.to_owned(),
+                    value: "msg-dup-1".to_owned(),
+                },
+                Pbbp2Header {
+                    key: HEADER_TYPE.to_owned(),
+                    value: MESSAGE_TYPE_CARD.to_owned(),
+                },
+                Pbbp2Header {
+                    key: HEADER_BIZ_RT.to_owned(),
+                    value: "1".to_owned(),
+                },
+                Pbbp2Header {
+                    key: HEADER_BIZ_RT.to_owned(),
+                    value: "2".to_owned(),
+                },
+            ],
+            ..Pbbp2Frame::default()
+        };
+
+        assert_eq!(frame.header(HEADER_TYPE), Some(MESSAGE_TYPE_CARD));
+        assert_eq!(frame.header(HEADER_BIZ_RT), Some("2"));
+
+        frame.set_header(HEADER_TYPE, MESSAGE_TYPE_PONG);
+        frame.set_header(HEADER_BIZ_RT, "42");
+
+        assert_eq!(frame.header(HEADER_TYPE), Some(MESSAGE_TYPE_PONG));
+        assert_eq!(frame.header(HEADER_BIZ_RT), Some("42"));
+        assert_eq!(frame.header(HEADER_MESSAGE_ID), Some("msg-dup-1"));
+        assert_eq!(
+            frame
+                .headers
+                .iter()
+                .filter(|header| header.key == HEADER_TYPE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            frame
+                .headers
+                .iter()
+                .filter(|header| header.key == HEADER_BIZ_RT)
+                .count(),
+            1
+        );
+        assert_eq!(frame.headers.len(), 3);
+
+        let roundtripped = Pbbp2Frame::decode(&frame.encode()).expect("decode deduplicated frame");
+        assert_eq!(roundtripped, frame);
+        assert_eq!(roundtripped.header(HEADER_TYPE), Some(MESSAGE_TYPE_PONG));
+        assert_eq!(roundtripped.header(HEADER_BIZ_RT), Some("42"));
     }
 
     #[test]
