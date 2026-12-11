@@ -780,3 +780,621 @@ async fn checkpoint_save_tool_sets_updates_and_clears_workspace_and_global_check
 
     assert_eq!(outbox.load_task_checkpoint(None).unwrap(), None);
 }
+
+#[test]
+fn dreaming_scheduler_skips_with_zero_work_when_no_new_sessions_and_preserves_last_dream_at_ms() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = crate::DurableInbox::new(store.clone(), pairing);
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    // Verify dream_thread_key / is_dream_thread helpers.
+    let dream_thread = dream_thread_key();
+    assert_eq!(dream_thread.channel_id, DREAM_THREAD_CHANNEL);
+    assert_eq!(dream_thread.conversation_id, DREAM_THREAD_CONVERSATION);
+    assert!(is_dream_thread(&dream_thread));
+    assert!(!is_dream_thread(&ThreadKey::new("feishu", "dm-owner")));
+
+    // Verify exact DreamingConfig defaults & deny_unknown_fields.
+    let cfg: DreamingConfig =
+        serde_json::from_str("{}").expect("deserialize default DreamingConfig");
+    assert_eq!(
+        cfg,
+        DreamingConfig {
+            enabled: true,
+            interval_ms: 86_400_000,
+            min_idle_ms: 300_000,
+            stale_checkpoint_ttl_ms: 604_800_000,
+            max_transcript_excerpt_bytes: 24_576,
+        }
+    );
+    assert!(serde_json::from_str::<DreamingConfig>(r#"{"unknownField":1}"#).is_err());
+
+    let scheduler = DreamingScheduler::new(store, inbox.clone(), &sessions_dir, cfg);
+    let initial_state = scheduler.load_state().expect("load default dreaming state");
+    assert_eq!(initial_state.last_dream_at_ms, 0);
+    assert_eq!(initial_state.cooldown_until_ms, 0);
+    assert_eq!(initial_state.last_reviewed_mtime_ms, 0);
+    assert_eq!(initial_state.last_status, "never");
+
+    // Seed only `dreaming.jsonl` and a header-only `.jsonl`: neither qualifies as new activity.
+    let t0 = 1_750_000_000_000_i64;
+    let dreaming_path = sessions_dir.join(DREAM_SESSION_FILENAME);
+    std::fs::write(
+        &dreaming_path,
+        concat!(
+            r#"{"kind":"header","version":4,"id":"dream-old","createdAt":1749999000000}"#,
+            "\n",
+            r#"{"kind":"entry","lane":"main","type":"message","id":"m1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:00Z","message":{"role":"user","content":"Previous dream","timestamp":1749999000000}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let header_only_path = sessions_dir.join("header-only.jsonl");
+    std::fs::write(
+        &header_only_path,
+        concat!(
+            r#"{"kind":"header","version":4,"id":"sess-empty","createdAt":1749999000000}"#,
+            "\n",
+            r#"{"kind":"lane","seq":1,"lane":"main","leafId":null}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // 0-activity poll returns false and leaves `last_dream_at_ms` untouched (0).
+    assert!(
+        !scheduler
+            .poll_automatic_due(t0, 0, t0 - 400_000)
+            .expect("poll with no qualifying sessions")
+    );
+    let after_skip = scheduler.load_state().expect("reload state");
+    assert_eq!(after_skip.last_dream_at_ms, 0);
+    assert_eq!(after_skip.last_status, "never");
+
+    // A new qualifying session appears 10s after `t0`, so `t0 + 30_000` MUST still return false
+    // without touching disk due to the 60,000 ms in-memory scan throttle.
+    let real_session_path = sessions_dir.join("feishu-dm-owner.jsonl");
+    {
+        let mut f = std::fs::File::create(&real_session_path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-1","createdAt":1750000010000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"e1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:10Z","message":{{"role":"user","content":"Check service health","timestamp":1750000010000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis((t0 + 10_000) as u64))
+            .unwrap();
+    }
+
+    assert!(
+        !scheduler
+            .poll_automatic_due(t0 + 30_000, 0, t0 - 400_000)
+            .expect("60s scan throttle must short-circuit before scanning disk")
+    );
+
+    // Once 60,000 ms scan throttle elapses AND system is idle (`min_idle_ms = 300_000`),
+    // active runs or insufficient idle time still block, and idle + empty inbox triggers immediately!
+    let t_ready = t0 + 60_000;
+    assert!(
+        !scheduler
+            .poll_automatic_due(t_ready, 1, t0 - 400_000)
+            .expect("active run blocks automatic dreaming")
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(t_ready, 0, t_ready - 100_000)
+            .expect("insufficient idle time blocks automatic dreaming")
+    );
+    assert!(
+        scheduler
+            .poll_automatic_due(t_ready, 0, t0 - 400_000)
+            .expect(
+                "triggers immediately once 60s throttle & min_idle_ms pass without waiting 24h"
+            )
+    );
+
+    // Pending DurableInbox work also blocks automatic dreaming.
+    let env = pi_plugin::channel::InboundEnvelope::new(
+        ThreadKey::new("feishu", "dm-owner"),
+        pi_plugin::channel::ChannelPrincipal::new("owner").with_verified_owner(true),
+        pi_plugin::channel::InboundKind::Prompt {
+            text: "Queued prompt".to_owned(),
+            attachments: Vec::new(),
+            workspace_hint: None,
+            reply_policy: pi_plugin::channel::ReplyPolicy::Conversational,
+        },
+    );
+    inbox
+        .admit_trusted(env, t_ready)
+        .expect("admit pending prompt");
+    assert!(
+        !scheduler
+            .poll_automatic_due(t_ready + 120_000, 0, t0 - 400_000)
+            .expect("non-empty inbox blocks automatic dreaming")
+    );
+
+    // Completing the pending inbox item and disabling Dreaming (`enabled = false`) blocks polling.
+    let claim = inbox
+        .claim_next_ready(t_ready + 120_000, 1)
+        .unwrap()
+        .unwrap();
+    inbox
+        .complete_claim(&claim.claim_id, t_ready + 120_001)
+        .unwrap();
+    let shared_cfg = std::sync::Arc::new(std::sync::RwLock::new(DreamingConfig {
+        enabled: false,
+        ..DreamingConfig::default()
+    }));
+    let disabled_scheduler = scheduler.clone().with_shared_config(shared_cfg);
+    assert!(
+        !disabled_scheduler
+            .poll_automatic_due(t_ready + 600_000, 0, t0 - 400_000)
+            .expect("disabled config blocks automatic dreaming")
+    );
+
+    // After record_completed, polling <24h later returns false, and >=24h later with no newer
+    // sessions returns false while preserving last_dream_at_ms.
+    let done_at = t_ready + 5_000;
+    let done_state = scheduler
+        .record_completed(
+            done_at,
+            "dream-sess-done",
+            t0 + 10_000,
+            Some("Consolidated"),
+        )
+        .expect("record completed");
+    assert_eq!(done_state.last_dream_at_ms, done_at);
+    assert_eq!(done_state.cooldown_until_ms, 0);
+    assert_eq!(done_state.last_reviewed_mtime_ms, t0 + 10_000);
+    assert_eq!(done_state.last_status, "completed");
+    assert!(
+        !scheduler
+            .poll_automatic_due(done_at + 100_000, 0, done_at - 400_000)
+            .expect("within 24h interval must not trigger")
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(done_at + 86_400_000, 0, done_at)
+            .expect("24h later with no newer sessions must skip at 0-token")
+    );
+    assert_eq!(scheduler.load_state().unwrap().last_dream_at_ms, done_at);
+}
+
+#[test]
+fn dreaming_scheduler_skipped_budget_sets_24h_cooldown_without_advancing_reviewed_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = crate::DurableInbox::new(store.clone(), pairing);
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let scheduler = DreamingScheduler::new(store, inbox, &sessions_dir, DreamingConfig::default());
+
+    let t1 = 1_750_000_000_000_i64;
+    let reviewed_mtime_1 = t1 - 500_000;
+    scheduler
+        .record_completed(
+            t1,
+            "dream-sess-1",
+            reviewed_mtime_1,
+            Some("Consolidated staging notes"),
+        )
+        .expect("record initial completed dream");
+
+    // A new session arrives after `reviewed_mtime_1`.
+    let session_path = sessions_dir.join("sess-new.jsonl");
+    {
+        let mut f = std::fs::File::create(&session_path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-new","createdAt":1750001000000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"m1","seq":1,"parentId":null,"timestamp":"2025-06-21T01:00:00Z","message":{{"role":"user","content":"Investigate Redis spike","timestamp":1750001000000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis((t1 + 1_000_000) as u64))
+            .unwrap();
+    }
+
+    let t2 = t1 + 86_400_000;
+    assert!(
+        scheduler
+            .poll_automatic_due(t2, 0, t2 - 600_000)
+            .expect("due after 24h with new session")
+    );
+
+    // Budget is exhausted -> record_skipped_budget preserves `last_dream_at_ms` & `last_reviewed_mtime_ms`
+    // and sets `cooldown_until_ms = t2 + 86_400_000`.
+    let skipped = scheduler
+        .record_skipped_budget(t2)
+        .expect("record skipped budget");
+    assert_eq!(skipped.last_dream_at_ms, t1);
+    assert_eq!(skipped.last_reviewed_mtime_ms, reviewed_mtime_1);
+    assert_eq!(skipped.cooldown_until_ms, t2 + 86_400_000);
+    assert_eq!(skipped.last_status, "skipped_budget");
+
+    let persisted = scheduler.load_state().expect("reload persisted state");
+    assert_eq!(persisted, skipped);
+
+    // Must NOT loop during the 24h cooldown (even after 60s scan throttle elapses).
+    assert!(
+        !scheduler
+            .poll_automatic_due(t2 + 100, 0, t2 - 600_000)
+            .expect("cooldown blocks immediate retry")
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(t2 + 60_000, 0, t2 - 600_000)
+            .expect("cooldown blocks retry past 60s throttle")
+    );
+    assert!(
+        !scheduler
+            .poll_automatic_due(t2 + 86_399_999, 0, t2 - 600_000)
+            .expect("1ms before cooldown expiry still blocked")
+    );
+
+    // Once cooldown expires, the unreviewed session immediately qualifies.
+    let t3 = t2 + 86_400_000;
+    assert!(
+        scheduler
+            .poll_automatic_due(t3, 0, t3 - 600_000)
+            .expect("unreviewed session triggers once cooldown expires")
+    );
+
+    // `record_failed` also preserves `last_dream_at_ms` & `last_reviewed_mtime_ms` while setting short backoff.
+    let failed = scheduler
+        .record_failed(t3, Some("dream-sess-fail"), Some("transient network error"))
+        .expect("record failed");
+    assert_eq!(failed.last_dream_at_ms, t1);
+    assert_eq!(failed.last_reviewed_mtime_ms, reviewed_mtime_1);
+    assert_eq!(failed.last_status, "failed");
+    assert_eq!(
+        failed.last_summary.as_deref(),
+        Some("transient network error")
+    );
+    assert!(failed.cooldown_until_ms > t3);
+}
+
+#[test]
+fn collect_incremental_transcripts_excludes_dreaming_jsonl_empty_headers_and_truncates_utf8_safely()
+{
+    use std::io::Write as _;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let sessions_dir = sandbox.path().join("sessions");
+    assert_eq!(
+        collect_incremental_transcripts(&sessions_dir, 0, 24_576).expect("missing dir -> None"),
+        None
+    );
+
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+    let since_mtime_ms = 1_750_000_000_000_i64;
+
+    // 1. Excluded: `dreaming.jsonl` with newer mtime and real messages.
+    {
+        let mut f = std::fs::File::create(sessions_dir.join(DREAM_SESSION_FILENAME)).unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"dream-1","createdAt":1750000100000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"d1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:00Z","message":{{"role":"user","content":"DREAMING_SECRET_EXCLUDED","timestamp":1750000100000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis((since_mtime_ms + 50_000) as u64))
+            .unwrap();
+    }
+
+    // 2. Excluded: header-only + non-message entries (0 user/assistant messages).
+    {
+        let mut f = std::fs::File::create(sessions_dir.join("header-only.jsonl")).unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-header-only","createdAt":1750000200000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"record","type":"abort_requested","id":"r1","seq":1,"lane":"main","timestamp":"2025-06-21T00:00:00Z","runId":"run-1"}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis((since_mtime_ms + 40_000) as u64))
+            .unwrap();
+    }
+
+    // 3. Excluded: non-.jsonl sidecar file.
+    std::fs::write(
+        sessions_dir.join("feishu.thread.json"),
+        r#"{"sessionId":"sess-sidecar"}"#,
+    )
+    .unwrap();
+
+    // 4. Excluded: stale `.jsonl` with `mtime <= since_mtime_ms`.
+    {
+        let mut f = std::fs::File::create(sessions_dir.join("stale.jsonl")).unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-stale","createdAt":1749999000000}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"s1","seq":1,"parentId":null,"timestamp":"2025-06-20T00:00:00Z","message":{{"role":"user","content":"STALE_SESSION_EXCLUDED","timestamp":1749999000000}}}}"#
+        )
+        .unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(since_mtime_ms as u64))
+            .unwrap();
+    }
+
+    // 5. Included: qualifying Pi v4 session with >24,576 bytes of CJK text so truncation crosses multi-byte UTF-8.
+    let active_mtime_ms = since_mtime_ms + 20_000;
+    let cjk_payload = format!("排查支付网关延迟问题：{}", "记".repeat(9_000)); // > 27,000 UTF-8 bytes
+    assert!(cjk_payload.len() > 24_576);
+    {
+        let mut f = std::fs::File::create(sessions_dir.join("active-cjk.jsonl")).unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"header","version":4,"id":"sess-active-cjk","createdAt":1750000020000,"cwd":"/repo/payments"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"u1","seq":1,"parentId":null,"timestamp":"2025-06-21T00:00:20Z","message":{{"role":"user","content":"Check latency on payments-svc","timestamp":1750000020000}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"a1","seq":2,"parentId":"u1","timestamp":"2025-06-21T00:00:21Z","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"tc-1","name":"bash","arguments":{{"command":"curl -s localhost:8080/health"}}}}],"api":"openai-completions","provider":"openai","model":"gpt-4o","usage":{{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}},"stopReason":"toolUse","timestamp":1750000021000}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"kind":"entry","lane":"main","type":"message","id":"t1","seq":3,"parentId":"a1","timestamp":"2025-06-21T00:00:22Z","message":{{"role":"toolResult","toolCallId":"tc-1","toolName":"bash","content":[{{"type":"text","text":"p99=420ms ok"}}],"isError":false,"timestamp":1750000022000}}}}"#
+        )
+        .unwrap();
+        let assistant_line = serde_json::json!({
+            "kind": "entry",
+            "lane": "main",
+            "type": "message",
+            "id": "a2",
+            "seq": 4,
+            "parentId": "t1",
+            "timestamp": "2025-06-21T00:00:23Z",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": cjk_payload }],
+                "api": "openai-completions",
+                "provider": "openai",
+                "model": "gpt-4o",
+                "usage": { "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2 },
+                "stopReason": "stop",
+                "timestamp": 1750000023000_i64
+            }
+        });
+        writeln!(f, "{assistant_line}").unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(active_mtime_ms as u64))
+            .unwrap();
+    }
+
+    let delta = collect_incremental_transcripts(&sessions_dir, since_mtime_ms, 24_576)
+        .expect("collect transcripts")
+        .expect("one qualifying session");
+    assert_eq!(delta.session_count, 1);
+    assert_eq!(delta.max_mtime_ms, active_mtime_ms);
+    assert!(
+        delta.excerpt.len() <= 24_576,
+        "excerpt must stay <= 24,576 bytes, got {}",
+        delta.excerpt.len()
+    );
+    assert!(!delta.excerpt.contains("DREAMING_SECRET_EXCLUDED"));
+    assert!(!delta.excerpt.contains("STALE_SESSION_EXCLUDED"));
+    assert!(!delta.excerpt.contains("sess-header-only"));
+    assert!(delta.excerpt.contains("sess-active-cjk"));
+    assert!(delta.excerpt.contains("Check latency on payments-svc"));
+    assert!(delta.excerpt.contains("p99=420ms ok"));
+
+    // Also test non-3-aligned `max_bytes` values around `24_576` so mid-CJK byte boundaries
+    // (`24_574`, `24_575`, `24_576`, `24_577`) are all exercised without panicking.
+    for cap in [24_574_usize, 24_575, 24_576, 24_577] {
+        let bounded = collect_incremental_transcripts(&sessions_dir, since_mtime_ms, cap)
+            .expect("bounded collect")
+            .expect("some delta");
+        assert!(bounded.excerpt.len() <= cap);
+        assert!(bounded.excerpt.contains("[transcript excerpt truncated]"));
+        assert!(std::str::from_utf8(bounded.excerpt.as_bytes()).is_ok());
+    }
+}
+
+#[test]
+fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pending_approval() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = crate::DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing);
+    let approvals = crate::ApprovalService::new(store.clone(), outbox.clone());
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+
+    let scheduler = DreamingScheduler::new(
+        store,
+        inbox,
+        &sessions_dir,
+        DreamingConfig::default(), // 7d = 604_800_000 ms
+    );
+
+    let now_ms = 2_000_000_000_000_i64;
+    let ttl_ms = 604_800_000_i64;
+
+    // 1. Stale workspace checkpoint (>7d old) with NO pending approval -> PRUNE.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::for_workspace(
+            "ws-stale-no-approval",
+            "Old deploy check",
+            None,
+            now_ms - ttl_ms - 1,
+        ))
+        .unwrap();
+
+    // 2. Stale workspace checkpoint (>7d old) WITH active unexpired pending approval -> KEEP.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::for_workspace(
+            "ws-stale-with-pending",
+            "Waiting on owner deploy approval",
+            Some("owner approval".to_owned()),
+            now_ms - ttl_ms - 500_000,
+        ))
+        .unwrap();
+    let thread_ws = ThreadKey::new("feishu", "dm-owner");
+    let run_ctx_ws =
+        RunOutboxContext::conversational(thread_ws.clone()).with_now_ms(now_ms - 10_000);
+    let args_val = json!({ "command": "git push" });
+    approvals
+        .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+            session_id: "sess-ws-pending",
+            run_id: "run-1",
+            tool_call_id: "tc-1",
+            tool_name: "bash",
+            canonical_args_json: crate::canonical_json_string(&args_val),
+            canonical_args_hash: crate::canonical_args_hash(&args_val),
+            summary: "git push".to_owned(),
+            run_ctx: Some(&run_ctx_ws),
+            fallback_target: &crate::OutboxTarget::Thread {
+                thread: thread_ws.clone(),
+            },
+            fallback_workspace: Some("ws-stale-with-pending"),
+            now_ms: now_ms - 10_000,
+        })
+        .unwrap();
+
+    // 3. Stale workspace checkpoint (>7d old) whose pending approval already EXPIRED -> PRUNE.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::for_workspace(
+            "ws-stale-expired-approval",
+            "Expired approval waiting note",
+            None,
+            now_ms - ttl_ms - 100_000,
+        ))
+        .unwrap();
+    let short_approvals = approvals.clone().with_pending_ttl_ms(1_000);
+    short_approvals
+        .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+            session_id: "sess-ws-expired",
+            run_id: "run-2",
+            tool_call_id: "tc-2",
+            tool_name: "bash",
+            canonical_args_json: crate::canonical_json_string(&args_val),
+            canonical_args_hash: crate::canonical_args_hash(&args_val),
+            summary: "expired push".to_owned(),
+            run_ctx: Some(&run_ctx_ws),
+            fallback_target: &crate::OutboxTarget::Thread {
+                thread: thread_ws.clone(),
+            },
+            fallback_workspace: Some("ws-stale-expired-approval"),
+            now_ms: now_ms - 5_000, // expires_at_ms = now_ms - 4_000 <= now_ms
+        })
+        .unwrap();
+
+    // 4. Fresh workspace checkpoint (exactly 7d old, not strictly older than 7d) -> KEEP.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::for_workspace(
+            "ws-boundary-7d",
+            "Boundary 7d checkpoint",
+            None,
+            now_ms - ttl_ms,
+        ))
+        .unwrap();
+
+    // 5. Stale global checkpoint (>7d old) with NO global pending approval -> PRUNE.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::global(
+            "Stale global checkpoint",
+            None,
+            now_ms - ttl_ms - 10_000,
+        ))
+        .unwrap();
+
+    let pruned = scheduler
+        .prune_stale_checkpoints(now_ms)
+        .expect("prune stale checkpoints");
+    assert_eq!(pruned, 3, "expected 3 stale checkpoints pruned");
+    assert_eq!(
+        outbox
+            .load_task_checkpoint(Some("ws-stale-no-approval"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        outbox
+            .load_task_checkpoint(Some("ws-stale-expired-approval"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(outbox.load_task_checkpoint(None).unwrap(), None);
+    assert!(
+        outbox
+            .load_task_checkpoint(Some("ws-stale-with-pending"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        outbox
+            .load_task_checkpoint(Some("ws-boundary-7d"))
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. Re-seed stale global checkpoint WITH an active global pending approval (`workspace = None`) -> KEEP.
+    outbox
+        .save_task_checkpoint(&TaskCheckpoint::global(
+            "Global checkpoint protected by pending approval",
+            Some("global approval".to_owned()),
+            now_ms - ttl_ms - 50_000,
+        ))
+        .unwrap();
+    approvals
+        .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+            session_id: "sess-global-pending",
+            run_id: "run-3",
+            tool_call_id: "tc-3",
+            tool_name: "bash",
+            canonical_args_json: crate::canonical_json_string(&args_val),
+            canonical_args_hash: crate::canonical_args_hash(&args_val),
+            summary: "global approval".to_owned(),
+            run_ctx: Some(&run_ctx_ws),
+            fallback_target: &crate::OutboxTarget::Thread { thread: thread_ws },
+            fallback_workspace: None,
+            now_ms: now_ms - 10_000,
+        })
+        .unwrap();
+
+    assert_eq!(
+        scheduler.prune_stale_checkpoints(now_ms).unwrap(),
+        0,
+        "active global pending approval must protect stale global checkpoint"
+    );
+    assert!(outbox.load_task_checkpoint(None).unwrap().is_some());
+}

@@ -3,7 +3,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use crate::DaemonError;
 
 /// Current `PRAGMA user_version` for `state.db`.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 const SCHEMA_V1_DDL: &str = "
 CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -185,6 +185,18 @@ CREATE INDEX IF NOT EXISTS idx_approval_grants_lookup
     ON approval_grants(session_id, tool_name, canonical_args_hash, consumed_at_ms, expires_at_ms, seq);
 ";
 
+const SCHEMA_V3_DDL: &str = "
+CREATE TABLE IF NOT EXISTS dreaming_state (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    last_dream_at_ms INTEGER NOT NULL DEFAULT 0,
+    cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_dream_session_id TEXT,
+    last_reviewed_mtime_ms INTEGER NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT 'never',
+    last_summary TEXT
+);
+";
+
 pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -206,6 +218,10 @@ pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonE
             "ALTER TABLE outbox_items ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';",
         )
         .map_err(classify_sqlite_error)?;
+    }
+    if user_version < 3 {
+        tx.execute_batch(SCHEMA_V3_DDL)
+            .map_err(classify_sqlite_error)?;
     }
     if user_version < SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))

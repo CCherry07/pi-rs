@@ -60,7 +60,7 @@ pub use runtime::{
     DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe, PermissionRulesProbe,
     SpawnedDaemonEngine, WebhookAddrProbe,
     ipc::{
-        DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport,
+        DaemonDreamReport, DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport,
         DaemonReloadReport, DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary,
         DaemonStatusReport, DaemonSteerReport, DaemonWorktreeInfo, InboxQueueCounts, IpcRequest,
         IpcResponse, OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,

@@ -2034,3 +2034,96 @@ async fn thinking_delta_updates_live_progress_stage_and_resets_per_thinking_bloc
     client.stop().await.unwrap();
     running.stop_and_join().await.unwrap();
 }
+
+#[tokio::test]
+async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
+    // 1. Wire JSON roundtrip for TriggerDream, DreamReport, and DaemonStatusReport.dreaming.
+    let trigger_default: IpcRequest = serde_json::from_str(r#"{"type":"triggerDream"}"#).unwrap();
+    assert_eq!(trigger_default, IpcRequest::TriggerDream { force: false });
+
+    let trigger_force = IpcRequest::TriggerDream { force: true };
+    let trigger_json = serde_json::to_string(&trigger_force).unwrap();
+    assert_eq!(
+        serde_json::from_str::<IpcRequest>(&trigger_json).unwrap(),
+        trigger_force
+    );
+
+    let seeded_state = crate::DreamingState {
+        last_dream_at_ms: 1_750_000_000_000,
+        cooldown_until_ms: 0,
+        last_dream_session_id: Some("dream-sess-9".to_owned()),
+        last_reviewed_mtime_ms: 1_749_999_900_000,
+        last_status: "completed".to_owned(),
+        last_summary: Some("Updated notes/payments.md".to_owned()),
+    };
+    let report = DaemonDreamReport {
+        status: crate::DreamOutcomeStatus::Completed,
+        session_id: Some("dream-sess-9".to_owned()),
+        reviewed_sessions: 3,
+        pruned_checkpoints: 1,
+        summary: Some("Updated notes/payments.md".to_owned()),
+        state: seeded_state.clone(),
+    };
+    let resp_frame = IpcResponse::DreamReport(report.clone());
+    let resp_encoded = serde_json::to_vec(&resp_frame).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<IpcResponse>(&resp_encoded).unwrap(),
+        resp_frame
+    );
+
+    // 2. Live daemon IPC roundtrip: `status.dreaming` reads `dreaming_state` from `state.db`,
+    //    and `trigger_dream(force)` returns a structured `DaemonDreamReport`.
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let agent_dir = sandbox.path().join("agent");
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing);
+    let scheduler = crate::DreamingScheduler::new(
+        store.clone(),
+        inbox,
+        daemon_dir.path().join("sessions"),
+        crate::DreamingConfig::default(),
+    );
+    scheduler
+        .record_completed(
+            seeded_state.last_dream_at_ms,
+            "dream-sess-9",
+            seeded_state.last_reviewed_mtime_ms,
+            seeded_state.last_summary.as_deref(),
+        )
+        .expect("seed dreaming_state row");
+
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host = Arc::new(RecordingHost::default());
+    let bound = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        host,
+        None,
+        DaemonEngineOptions::default(),
+    )
+    .unwrap();
+    let running = bound.spawn();
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    let status = client.status().await.expect("query status");
+    assert_eq!(status.dreaming, Some(seeded_state.clone()));
+
+    let dream_report = client.trigger_dream(false).await.expect("trigger_dream");
+    assert_eq!(
+        dream_report.status,
+        crate::DreamOutcomeStatus::SkippedNoActivity
+    );
+    assert_eq!(dream_report.state, seeded_state);
+
+    let dream_forced = client
+        .trigger_dream(true)
+        .await
+        .expect("trigger_dream(true)");
+    assert_eq!(dream_forced.state, seeded_state);
+
+    client.stop().await.unwrap();
+    running.stop_and_join().await.unwrap();
+}

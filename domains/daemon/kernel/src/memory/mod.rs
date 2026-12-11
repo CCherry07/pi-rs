@@ -1,4 +1,5 @@
 pub mod checkpoint_tool;
+pub mod dreaming;
 pub mod home_layout;
 pub mod reported;
 #[cfg(test)]
@@ -7,6 +8,14 @@ mod tests;
 pub use checkpoint_tool::{
     CHECKPOINT_SAVE_TOOL_NAME, CheckpointSaveTool, MAX_CHECKPOINT_SUMMARY_CHARS,
     checkpoint_save_tool,
+};
+pub use dreaming::{
+    DEFAULT_DREAMING_INTERVAL_MS, DEFAULT_DREAMING_MIN_IDLE_MS,
+    DEFAULT_MAX_TRANSCRIPT_EXCERPT_BYTES, DEFAULT_STALE_CHECKPOINT_TTL_MS, DREAM_JOB_ID,
+    DREAM_SESSION_FILENAME, DREAM_THREAD_CHANNEL, DREAM_THREAD_CONVERSATION,
+    DREAMING_SCAN_THROTTLE_MS, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
+    DreamingState, TranscriptDelta, collect_incremental_transcripts, dream_thread_key,
+    is_dream_thread,
 };
 pub use home_layout::{DaemonHomeMemory, DaemonHomePathKind, MAX_INDEX_MD_PROMPT_BYTES};
 pub use reported::{

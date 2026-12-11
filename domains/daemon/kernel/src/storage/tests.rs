@@ -101,11 +101,11 @@ fn migrates_v1_state_db_to_v2_adding_outbox_attachments_json() {
         .expect("seed v1 schema and row");
     }
 
-    let store = DaemonStore::open(&dir).expect("migrate v1 state.db to v2");
+    let store = DaemonStore::open(&dir).expect("migrate v1 state.db to latest");
     assert_eq!(
         store.schema_version().expect("read schema version"),
-        2,
-        "migrated state.db must be at schema version 2"
+        SCHEMA_VERSION,
+        "migrated state.db must be at latest schema version"
     );
     let attachments_json: String = store
         .with_conn(|conn| {
@@ -128,8 +128,11 @@ fn migrates_v1_state_db_to_v2_adding_outbox_attachments_json() {
         .expect("rewind user_version to 1 for idempotency check");
     drop(store);
 
-    let reopened = DaemonStore::open(&dir).expect("idempotent v1->v2 migration");
-    assert_eq!(reopened.schema_version().expect("schema version"), 2);
+    let reopened = DaemonStore::open(&dir).expect("idempotent v1->latest migration");
+    assert_eq!(
+        reopened.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
 
     let outbox = crate::DurableOutbox::new(reopened.clone(), crate::PairingService::new(reopened));
     let migrated = outbox
@@ -138,6 +141,57 @@ fn migrates_v1_state_db_to_v2_adding_outbox_attachments_json() {
         .expect("migrated v1 row must exist");
     assert_eq!(migrated.body, "Existing body");
     assert!(migrated.attachments.is_empty());
+}
+
+#[test]
+fn migrates_v2_state_db_to_v3_adding_dreaming_state() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let db_path = dir.state_db_path();
+    {
+        let precreated = dir
+            .ensure_private_file(&db_path)
+            .expect("precreate private state.db");
+        drop(precreated);
+
+        let conn = Connection::open(&db_path).expect("open raw v2 sqlite connection");
+        conn.execute_batch(
+            "CREATE TABLE daemon_meta (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            PRAGMA user_version = 2;",
+        )
+        .expect("seed v2 schema");
+    }
+
+    let store = DaemonStore::open(&dir).expect("migrate v2 state.db to v3");
+    assert_eq!(store.schema_version().expect("schema version"), 3);
+
+    let table_exists: bool = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dreaming_state')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(classify_sqlite_error)
+        })
+        .expect("query dreaming_state existence");
+    assert!(table_exists, "v2->v3 migration must create dreaming_state");
+
+    // Verify idempotency when rewinding user_version back to 2.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .map_err(classify_sqlite_error)
+        })
+        .unwrap();
+    drop(store);
+
+    let reopened = DaemonStore::open(&dir).expect("idempotent v2->v3 migration");
+    assert_eq!(reopened.schema_version().expect("schema version"), 3);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{ApprovalResolution, DaemonError, PendingApproval};
+use crate::{ApprovalResolution, DaemonError, DreamOutcomeStatus, DreamingState, PendingApproval};
 
 /// Maximum single NDJSON IPC frame size accepted over `daemon.sock` (16 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -73,6 +73,8 @@ pub struct DaemonStatusReport {
     pub permission_mode: Option<crate::OwnerPermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_rules: Option<crate::PermissionRuleCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dreaming: Option<DreamingState>,
 }
 
 /// Generation swap summary returned by [`IpcRequest::Reload`].
@@ -419,6 +421,20 @@ pub struct DaemonSteerReport {
     pub queued_inbox_receipt_id: Option<String>,
 }
 
+/// Execution summary returned by [`IpcRequest::TriggerDream`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDreamReport {
+    pub status: DreamOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub reviewed_sessions: usize,
+    pub pruned_checkpoints: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub state: DreamingState,
+}
+
 /// NDJSON request sent by local CLI/TUI clients over `<agent_dir>/daemon/daemon.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -480,6 +496,10 @@ pub enum IpcRequest {
     ReleaseSessionLease {
         target: String,
     },
+    TriggerDream {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 /// NDJSON response or stream frame emitted over `<agent_dir>/daemon/daemon.sock`.
@@ -537,6 +557,7 @@ pub enum IpcResponse {
     LeaseReleased {
         release: SessionLeaseRelease,
     },
+    DreamReport(DaemonDreamReport),
 }
 
 impl<'de> Deserialize<'de> for IpcResponse {
@@ -604,6 +625,7 @@ impl<'de> Deserialize<'de> for IpcResponse {
             LeaseReleased {
                 release: SessionLeaseRelease,
             },
+            DreamReport(DaemonDreamReport),
         }
 
         let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
@@ -654,6 +676,7 @@ impl<'de> Deserialize<'de> for IpcResponse {
                         was_running,
                     },
                     NonStreamResponse::LeaseReleased { release } => Self::LeaseReleased { release },
+                    NonStreamResponse::DreamReport(report) => Self::DreamReport(report),
                 })
             }
         }

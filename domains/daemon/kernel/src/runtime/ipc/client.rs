@@ -5,7 +5,7 @@ use tokio::io::BufReader;
 use tokio::net::UnixStream;
 
 use super::protocol::{
-    DaemonHandoffReport, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
+    DaemonDreamReport, DaemonHandoffReport, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
     DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport,
     DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, map_ipc_error,
     read_ndjson_frame, write_ndjson_frame,
@@ -371,6 +371,15 @@ impl DaemonIpcClient {
             IpcResponse::LeaseReleased { release } => Ok(release),
             other => Err(DaemonError::InvalidInput(format!(
                 "unexpected IPC response for ReleaseSessionLease: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn trigger_dream(&self, force: bool) -> Result<DaemonDreamReport, DaemonError> {
+        match self.request(&IpcRequest::TriggerDream { force }).await? {
+            IpcResponse::DreamReport(report) => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for TriggerDream: {other:?}"
             ))),
         }
     }
