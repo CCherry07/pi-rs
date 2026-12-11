@@ -25,6 +25,7 @@ mod runtime;
 pub(in crate::tui) struct ExtensionSurface {
     graphics: RefCell<super::graphics::Graphics>,
     frame: UiSurfaceFrame,
+    host_statuses: std::collections::BTreeMap<String, String>,
     owners: owners::SurfaceOwners,
     forwarded: VecDeque<Event>,
     expected_transcript: HashMap<usize, String>,
@@ -86,6 +87,7 @@ impl Default for ExtensionSurface {
         Self {
             graphics: RefCell::default(),
             frame: UiSurfaceFrame::default(),
+            host_statuses: std::collections::BTreeMap::new(),
             owners: owners::SurfaceOwners::default(),
             forwarded: VecDeque::new(),
             expected_transcript: HashMap::new(),
@@ -112,6 +114,24 @@ impl ExtensionSurface {
         snapshot: &UiSurfaceSnapshot,
     ) -> SurfaceRequestOutcome {
         match request {
+            SurfaceRequest::Status { key, text } => {
+                let normalized = text
+                    .as_deref()
+                    .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|clean| !clean.is_empty());
+                let changed = match normalized {
+                    Some(clean) => {
+                        self.host_statuses.insert(key, clean.clone()).as_deref()
+                            != Some(clean.as_str())
+                    }
+                    None => self.host_statuses.remove(&key).is_some(),
+                };
+                SurfaceRequestOutcome {
+                    effect: None,
+                    visual_dirty: changed,
+                    snapshot_dirty: false,
+                }
+            }
             SurfaceRequest::Exchange(frame, response) => {
                 let changed = self.exchange(frame, response, snapshot);
                 SurfaceRequestOutcome {
@@ -474,6 +494,9 @@ impl ExtensionSurface {
                     statuses.push((region.id.clone(), trimmed.to_string()));
                 }
             }
+        }
+        for (key, text) in &self.host_statuses {
+            statuses.push((key.clone(), text.clone()));
         }
         statuses
     }
@@ -1684,6 +1707,77 @@ mod tests {
         assert_eq!(
             focused_owner(&surface),
             Some(("starline".into(), "editor".into()))
+        );
+    }
+
+    #[test]
+    fn host_status_notifications_set_update_clear_and_coexist_with_js_statuses() {
+        let mut surface = ExtensionSurface::default();
+        let snapshot = UiSurfaceSnapshot::default();
+
+        let first = surface.handle_request_tracked(
+            SurfaceRequest::Status {
+                key: "budget".into(),
+                text: Some("budget 7d $12.4/$30\n· $82.4/$200".into()),
+            },
+            &snapshot,
+        );
+        assert!(first.visual_dirty);
+        assert!(!first.snapshot_dirty);
+        assert_eq!(
+            surface.extension_statuses(),
+            vec![("budget".into(), "budget 7d $12.4/$30 · $82.4/$200".into())]
+        );
+
+        // Identical sanitized update does not mark visual_dirty.
+        let same = surface.handle_request_tracked(
+            SurfaceRequest::Status {
+                key: "budget".into(),
+                text: Some("budget 7d $12.4/$30 · $82.4/$200".into()),
+            },
+            &snapshot,
+        );
+        assert!(!same.visual_dirty);
+
+        // Coexists with JS `_statuses` footer region.
+        let (sender, _rx) = oneshot::channel();
+        surface.handle_request_tracked(
+            SurfaceRequest::Exchange(
+                UiSurfaceFrame {
+                    owner: "js-host".into(),
+                    revision: 1,
+                    regions: vec![UiRegion {
+                        id: "_statuses".into(),
+                        placement: UiRegionPlacement::Footer,
+                        root: UiNode::text("status-root", "js-pill"),
+                        overlay: None,
+                    }],
+                    ..UiSurfaceFrame::default()
+                },
+                sender,
+            ),
+            &snapshot,
+        );
+        assert_eq!(
+            surface.extension_statuses(),
+            vec![
+                ("_statuses".into(), "js-pill".into()),
+                ("budget".into(), "budget 7d $12.4/$30 · $82.4/$200".into()),
+            ]
+        );
+
+        // Clearing with None or whitespace-only removes the host entry while keeping JS `_statuses`.
+        let cleared = surface.handle_request_tracked(
+            SurfaceRequest::Status {
+                key: "budget".into(),
+                text: None,
+            },
+            &snapshot,
+        );
+        assert!(cleared.visual_dirty);
+        assert_eq!(
+            surface.extension_statuses(),
+            vec![("_statuses".into(), "js-pill".into())]
         );
     }
 }

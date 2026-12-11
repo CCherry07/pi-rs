@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 pub(in crate::tui) enum SurfaceRequest {
     Exchange(UiSurfaceFrame, oneshot::Sender<UiSurfaceEvent>),
     Command(String, UiCommand),
+    Status { key: String, text: Option<String> },
 }
 pub(crate) struct SurfaceReceiver {
     pub(crate) theme: Option<String>,
@@ -45,6 +46,19 @@ impl PluginUiService {
 
 #[async_trait]
 impl PluginUiBridge for PluginUiService {
+    fn notification(&self, notification: pi_plugin::UiNotification) -> Result<bool, String> {
+        match notification {
+            pi_plugin::UiNotification::Status { key, text } => self
+                .surfaces
+                .send(SurfaceRequest::Status { key, text })
+                .map(|()| true)
+                .map_err(|_| "extension UI closed".into()),
+            pi_plugin::UiNotification::Notify { message, level } => {
+                self.notify(level.unwrap_or(pi_plugin::NoticeLevel::Info), message)
+            }
+            _ => Ok(false),
+        }
+    }
     fn surface_snapshot(&self) -> Result<UiSurfaceSnapshot, String> {
         Ok(self
             .snapshot
@@ -121,5 +135,21 @@ mod tests {
                 .is_err()
         );
         assert!(surfaces.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn status_notification_forwards_to_surface_receiver() {
+        let (ui, mut receiver) = PluginUiService::channel();
+        assert_eq!(
+            ui.notification(pi_plugin::UiNotification::Status {
+                key: "alpha".into(),
+                text: Some("ok".into()),
+            }),
+            Ok(true)
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(SurfaceRequest::Status { key, text: Some(text) }) if key == "alpha" && text == "ok"
+        ));
     }
 }
