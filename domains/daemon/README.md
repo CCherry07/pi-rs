@@ -15,4 +15,8 @@ components):
 - **Internal (`host/tool_fence`):** `DaemonBoundTool`, `DaemonDynamicScheduleTool`, and `check_daemon_tool_confinement` for live workspace/root rebinding, personal `index.md`/`notes/**` write exemptions (even in `read_only` workspaces), and constitutional write protection for `instructions.md`
 - **Internal (`host/dreaming_runner`, exposed via `DaemonSessionRunner`):** drives the 24h idle Dreaming consolidation pass with public `DreamingScheduler` (0-token skip when inactive, fresh single-turn `dreaming.jsonl` excluded from `list_sessions()`, >7d `task_checkpoints` pruning on completion, `pi-plugin-budget` cooldown on exhaustion, and `IpcRequest::TriggerDream`)
 
+First-party Always-On Daemon plugins live under `plugins/` inside this domain:
+
+- [`plugins/channels/pi-plugin-feishu`](plugins/channels/pi-plugin-feishu/Cargo.toml): pure-Rust Feishu/Lark `ChannelPlugin` (outbound WebSocket `pbbp2`, CardKit v1 streaming + `PATCH` fallback, interactive approval cards, and attachment delivery)
+
 `domains/coding` (`pi-coding`) stays completely decoupled from `pi-daemon` and `pi-daemon-kernel` (enforced by `crates/pi/tests/dependency_graph.rs`).

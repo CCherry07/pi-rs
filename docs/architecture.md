@@ -510,6 +510,8 @@ domains/daemon/kernel             domain-neutral Always-On daemon kernel (`Priva
                                 `daemon.sock` IPC, supervisor)
 domains/daemon                    Always-On daemon Coding host composition (`DaemonSessionRunner`,
                                 `workspace_enter`, worktrees, Lean Wakeup, `dreaming_runner`)
+domains/daemon/plugins/channels/pi-plugin-feishu
+                                pure-Rust Feishu/Lark ChannelPlugin (WSS pbbp2, CardKit v1 + PATCH fallback, attachments)
 crates/pi-agent                 Agent façade, AgentLoop, StreamAssembler, ToolScheduler
 crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
@@ -545,7 +547,6 @@ bindings/pi-napi                NAPI-RS boundary between Node callbacks and the 
 packages/pi                     Node launcher, jiti extension loader, and callback host
 crates/pi-test-support          deterministic scripted providers and tools for tests
 apps/pi-eval                    eval CLI and the first-party eval case catalog
-plugins/channels/pi-plugin-feishu         pure-Rust Feishu/Lark ChannelPlugin (WSS pbbp2, CardKit v1 + PATCH fallback, attachments)
 plugins/providers/pi-plugin-openai        OpenAI provider plus reusable Responses wire support
 plugins/providers/pi-plugin-anthropic     Anthropic Messages, Claude Code mode, provider, and catalog
 plugins/providers/pi-plugin-xai           xAI Responses provider and Grok catalog
@@ -5136,7 +5137,7 @@ idle session RAM between discrete wakes:
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete
   replacement generation before draining retiring connections. Standalone `pi-cli` session runtimes
   skip `Channel` plugins completely at zero cost.
-- **First-party pure-Rust Feishu/Lark channel (`plugins/channels/pi-plugin-feishu`) & host bridges:**
+- **First-party pure-Rust Feishu/Lark channel (`domains/daemon/plugins/channels/pi-plugin-feishu`) & host bridges:**
   - **Pure outbound WebSocket long-connection (`pbbp2`):** `FeishuChannelPlugin` negotiates WSS
     endpoints via `POST /callback/ws/endpoint`, speaks a zero-`protoc` protobuf v3 `pbbp2` wire codec
     with multi-fragment reassembly, `ping`/`pong` keepalive, `2 × PingInterval` stale-connection
