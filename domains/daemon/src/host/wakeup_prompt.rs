@@ -38,6 +38,95 @@ use super::worktrees::ManagedWorktreeService;
 const DAEMON_SESSION_PLUGIN_ID: &str = "pi-coding-daemon-session";
 const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
 
+const STOCK_CODING_PREAMBLE: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+
+const DAEMON_PREAMBLE: &str = "You are an Always-On personal agent running inside pi-daemon. You sleep at zero cost between events and wake for short, discrete runs triggered by owner messages, timers, or external alerts.";
+
+const DREAMING_PREAMBLE: &str = "You are running a background Dreaming memory-consolidation pass inside pi-daemon. Curate durable topic notes in notes/ and keep index.md concise without sending external notifications.";
+
+const DAEMON_RUNTIME_SECTION: &str = "\
+<daemon_runtime>
+## Unattended Daemon Execution Guidance
+- **Three run outcomes (quiet by default)**:
+  1. *Reply or Outbox delivery*: On direct owner `Prompt` turns, your final text reply is delivered automatically to the conversation thread — call `outbox_send` only when attaching files or sending a separate structured alert (never double-send), and use `channel_thread_context` when thread history is needed. On background wakes (`TimerWake`, `Alert`), plain text output is never delivered — call `outbox_send` only for genuinely new, actionable findings not already covered in the 48h Outbox ledger.
+  2. *Deferred approval*: Sensitive actions automatically suspend the run and send an approval card at zero token cost while asleep. Never attempt workarounds to bypass permission gates, and never modify `instructions.md` on background wakes.
+  3. *Deliberate silence*: When an inspection is healthy, routine, or unchanged since the 48h Outbox ledger, finish silently without calling `outbox_send`.
+- **Sleep instead of polling**: Never block with `sleep` loops in `bash` or `powershell` waiting on CI, builds, or external state; call `checkpoint_save` (`summary` + `waiting_for`), schedule a `follow_up` wake via `schedule`, and end the run immediately.
+- **Tool & repository discipline**: Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries. Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode. When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits).
+- **Lean Wakeup memory**: Consult the injected `index.md` routing table first, then open specific files under `notes/*.md` on demand instead of guessing; update `notes/<topic>.md` in place for durable facts and keep `index.md` to concise one-line summaries (`<= 4 KB`).
+</daemon_runtime>";
+
+fn strip_top_level_xml_section(prompt: &str, tag: &str) -> String {
+    let open = format!("<{tag}>\n");
+    let close = format!("\n</{tag}>");
+    let mut current = prompt.to_owned();
+
+    loop {
+        let mut found = None;
+        let mut search_from = 0;
+        while let Some(rel_idx) = current[search_from..].find(&open) {
+            let start = search_from + rel_idx;
+            let at_boundary = start == 0 || current[..start].ends_with("\n\n");
+            if at_boundary && let Some(rel_end) = current[start + open.len()..].find(&close) {
+                let end = start + open.len() + rel_end + close.len();
+                let end_at_boundary = end == current.len() || current[end..].starts_with("\n\n");
+                if end_at_boundary {
+                    found = Some((start, end));
+                    break;
+                }
+            }
+            search_from = start + open.len();
+        }
+
+        let Some((start, end)) = found else {
+            break;
+        };
+
+        if start == 0 && end == current.len() {
+            current.clear();
+            break;
+        } else if start == 0 {
+            current.replace_range(0..end + 2, "");
+        } else {
+            current.replace_range(start - 2..end, "");
+        }
+    }
+
+    current
+}
+
+/// Reshapes the Coding-domain base system prompt into a lean Always-On Daemon static prefix:
+/// replaces the stock interactive CLI preamble (preserving custom `SYSTEM.md` preambles),
+/// strips interactive TUI `<docs>` wakeup tax and static `<cwd>`, preserves `<tools>`, `<rules>`,
+/// `<project_context>`, and `<skills>`, and appends the static `<daemon_runtime>` contract on
+/// non-Dreaming runs.
+pub(super) fn reshape_base_system_prompt_for_daemon(base_prompt: &str, is_dream: bool) -> String {
+    let replaced_preamble = if let Some(rest) = base_prompt.strip_prefix(STOCK_CODING_PREAMBLE) {
+        let preamble = if is_dream {
+            DREAMING_PREAMBLE
+        } else {
+            DAEMON_PREAMBLE
+        };
+        format!("{preamble}{rest}")
+    } else {
+        base_prompt.to_owned()
+    };
+
+    let without_docs = strip_top_level_xml_section(&replaced_preamble, "docs");
+    let mut cleaned = strip_top_level_xml_section(&without_docs, "cwd")
+        .trim()
+        .to_owned();
+
+    if !is_dream {
+        if !cleaned.is_empty() {
+            cleaned.push_str("\n\n");
+        }
+        cleaned.push_str(DAEMON_RUNTIME_SECTION);
+    }
+
+    cleaned
+}
+
 pub(super) struct DaemonSessionPlugin {
     pub(super) state: Arc<DaemonSessionState>,
     pub(super) outbox: DurableOutbox,
@@ -173,21 +262,30 @@ impl Plugin for DaemonSessionPlugin {
         );
 
         let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
+        let is_background_wake = self.state.is_background_wake();
         let mut sections = Vec::new();
 
-        // 0. Guide tool choice toward direct read-only tools so routine inspection does not
-        //    needlessly trip unattended `codemode` approvals (omitted in Dreaming passes).
+        // 1. Live per-wake disposition and working-directory context (always placed after the
+        //    static prefix so Prompt Prefix Cache hits 100% of base + `<daemon_runtime>` + persona).
         if !is_dream {
-            sections.push(
-                "## Unattended Daemon Execution Guidance\n\
-                 - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
-                 - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
-                 - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
-                    .to_owned(),
-            );
+            let wake_mode_line = if is_background_wake {
+                "- Wake mode: background wake (`TimerWake` / `Alert` — Silent Run by default; plain text is not delivered, call `outbox_send` only for genuinely new, actionable findings)"
+            } else {
+                "- Wake mode: direct owner prompt (final text response is delivered automatically to this thread)"
+            };
+            if ws_state.workspace_name.is_some() {
+                sections.push(format!("## Active Wake Context\n{wake_mode_line}"));
+            } else {
+                sections.push(format!(
+                    "## Active Wake Context\n\
+                     {wake_mode_line}\n\
+                     - Active working directory: {} (personal daemon home; call `workspace_enter` before reading or editing a repository)",
+                    ws_state.snapshot.cwd().display()
+                ));
+            }
         }
 
-        // 1. If the session has promoted into a repository via `workspace_enter`, inject
+        // 2. If the session has promoted into a repository via `workspace_enter`, inject
         //    the live entered working directory, branch, and repository instructions per run.
         if !is_dream && let Some(ref ws_name) = ws_state.workspace_name {
             let mode_label = match ws_state.mode {
@@ -224,7 +322,7 @@ impl Plugin for DaemonSessionPlugin {
             sections.push(lines.join("\n"));
         }
 
-        // 2. Inject bounded `<agent_dir>/daemon/home/index.md` summary + `notes/` path guidance.
+        // 3. Inject bounded `<agent_dir>/daemon/home/index.md` summary + `notes/` path guidance.
         let index_section = self
             .state
             .home_memory
@@ -232,7 +330,7 @@ impl Plugin for DaemonSessionPlugin {
             .map_err(|err| PluginError::Failure(err.to_string()))?;
         sections.push(index_section);
 
-        // 3. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`
+        // 4. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`
         //    (omitted in Dreaming passes).
         if !is_dream {
             let effective_workspace = ws_state.workspace_name.clone().or_else(|| {
@@ -249,13 +347,14 @@ impl Plugin for DaemonSessionPlugin {
             }
         }
 
-        if self.frozen_prefix.is_empty() && sections.is_empty() {
+        let reshaped_base = reshape_base_system_prompt_for_daemon(&event.system_prompt, is_dream);
+        if reshaped_base.is_empty() && self.frozen_prefix.is_empty() && sections.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
         }
 
         let mut parts = Vec::with_capacity(1 + self.frozen_prefix.len() + sections.len());
-        if !event.system_prompt.is_empty() {
-            parts.push(event.system_prompt);
+        if !reshaped_base.is_empty() {
+            parts.push(reshaped_base);
         }
         parts.extend(self.frozen_prefix.iter().cloned());
         parts.extend(sections);

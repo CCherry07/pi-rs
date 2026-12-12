@@ -782,6 +782,28 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
         );
 
         let sys_prompt_1 = first_req["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            sys_prompt_1.contains("You are an Always-On personal agent running inside pi-daemon"),
+            "expected Always-On daemon preamble, got: {sys_prompt_1}"
+        );
+        assert!(
+            !sys_prompt_1.contains("You are a coding assistant running inside pi"),
+            "interactive CLI coding preamble must be replaced in daemon mode"
+        );
+        assert!(
+            !sys_prompt_1.contains("<docs>") && !sys_prompt_1.contains("docs/tui.md"),
+            "interactive TUI <docs> wakeup tax must be stripped from daemon system prompt"
+        );
+        assert!(
+            !sys_prompt_1.contains("<cwd>"),
+            "static <cwd> tag must be stripped in favor of live dynamic wake working directory"
+        );
+        assert!(
+            sys_prompt_1.contains("<daemon_runtime>")
+                && sys_prompt_1.contains("Deliberate silence")
+                && sys_prompt_1.contains("Deferred approval"),
+            "expected platform <daemon_runtime> three-outcomes contract in static prefix"
+        );
         assert!(sys_prompt_1.contains("Primary daemon soul."));
         assert!(sys_prompt_1.contains("Prefers concise Rust diffs."));
         assert!(sys_prompt_1.contains("Daemon Operating Instructions"));
@@ -804,11 +826,19 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
         );
         assert!(sys_prompt_2.contains("checks green"));
 
-        // Verify prefix ordering: static prefix comes BEFORE dynamic `## Unattended Daemon Execution Guidance` and `## Memory Index`,
-        // and the static prefix substring is byte-identical across Wake 1 and Wake 2.
-        let marker = "## Unattended Daemon Execution Guidance";
+        // Verify prefix ordering: static prefix (including <daemon_runtime>, <soul>, <user_profile>, <daemon_instructions>)
+        // comes BEFORE dynamic `## Active Wake Context` / `## Memory Index`, and is 100% byte-identical across wakes.
+        let marker = "## Active Wake Context";
+        assert!(
+            sys_prompt_1.contains(marker) && sys_prompt_2.contains(marker),
+            "expected dynamic `## Active Wake Context` boundary marker"
+        );
         let prefix_1 = sys_prompt_1.split(marker).next().unwrap();
         let prefix_2 = sys_prompt_2.split(marker).next().unwrap();
+        assert!(
+            prefix_1.contains("<daemon_runtime>") && prefix_1.contains("<daemon_instructions>"),
+            "both <daemon_runtime> and <daemon_instructions> must live inside the cached static prefix"
+        );
         assert_eq!(
             prefix_1, prefix_2,
             "frozen system prompt prefix must be 100% byte-identical for prefix cache hits"
@@ -1084,4 +1114,73 @@ async fn poll_idle_dream_revalidates_predicates_after_acquiring_dream_lock() {
     server_task.abort();
 
     runner.shutdown().await.unwrap();
+}
+
+#[test]
+fn daemon_system_prompt_reshaper_strips_tui_docs_and_cwd_preserves_skills_and_custom_preamble() {
+    let stock_base = "\
+You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.
+
+<tools>
+- read: Read file contents
+- bash: Execute shell commands
+
+Additional tools may be available.
+</tools>
+
+<rules>
+- Be concise in your responses
+</rules>
+
+<docs>
+Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):
+- Main documentation: /repo/README.md
+- When asked about: TUI components (docs/tui.md), keybindings (docs/keybindings.md), themes (docs/themes.md)
+</docs>
+
+<skills>
+- argos: Query monitoring alerts
+</skills>
+
+<cwd>
+/Users/test/.pi/agent/daemon/home
+</cwd>";
+
+    let reshaped = super::wakeup_prompt::reshape_base_system_prompt_for_daemon(stock_base, false);
+    assert!(
+        reshaped.starts_with("You are an Always-On personal agent running inside pi-daemon."),
+        "unexpected preamble: {reshaped}"
+    );
+    assert!(!reshaped.contains("You are a coding assistant running inside pi"));
+    assert!(!reshaped.contains("<docs>"));
+    assert!(!reshaped.contains("docs/tui.md"));
+    assert!(!reshaped.contains("<cwd>"));
+    assert!(reshaped.contains("<tools>"));
+    assert!(reshaped.contains("<rules>"));
+    assert!(reshaped.contains("<skills>\n- argos: Query monitoring alerts\n</skills>"));
+    assert!(reshaped.contains("<daemon_runtime>"));
+    assert!(reshaped.contains("Unattended Daemon Execution Guidance"));
+    assert!(reshaped.contains("Avoid using `codemode` for routine read-only checks"));
+    assert!(reshaped.contains("Never block with `sleep` loops"));
+
+    // Dreaming mode uses Dreaming preamble and omits `<daemon_runtime>` / `Unattended Daemon Execution Guidance`.
+    let dream_reshaped =
+        super::wakeup_prompt::reshape_base_system_prompt_for_daemon(stock_base, true);
+    assert!(dream_reshaped.starts_with(
+        "You are running a background Dreaming memory-consolidation pass inside pi-daemon."
+    ));
+    assert!(!dream_reshaped.contains("<docs>"));
+    assert!(!dream_reshaped.contains("<cwd>"));
+    assert!(!dream_reshaped.contains("<daemon_runtime>"));
+    assert!(!dream_reshaped.contains("Unattended Daemon Execution Guidance"));
+
+    // Custom `SYSTEM.md` preamble is preserved while `<docs>` and `<cwd>` remain stripped.
+    let custom_base =
+        "Custom team SRE persona.\n\n<skills>\n- k8s\n</skills>\n\n<cwd>\n/tmp\n</cwd>";
+    let custom_reshaped =
+        super::wakeup_prompt::reshape_base_system_prompt_for_daemon(custom_base, false);
+    assert!(custom_reshaped.starts_with("Custom team SRE persona."));
+    assert!(custom_reshaped.contains("<skills>\n- k8s\n</skills>"));
+    assert!(custom_reshaped.contains("<daemon_runtime>"));
+    assert!(!custom_reshaped.contains("<cwd>"));
 }

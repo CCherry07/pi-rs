@@ -16,14 +16,15 @@ const INDEX_FILENAME: &str = "index.md";
 const DEFAULT_INSTRUCTIONS_TEMPLATE: &str = "\
 # Daemon Operating Instructions
 
-You are a persistent Always-On assistant running with Lean Wakeup memory.
+<!-- Edit this file to customize your Always-On agent's priorities, tone, and notification thresholds. -->
 
-## Core Discipline
-1. **Silent Run by default**: On background wakes (`TimerWake`, `Alert`), finish silently with no `outbox_send` call unless there is genuinely new, actionable information not already covered in the 48h Outbox ledger.
-2. **Consult `index.md` before `notes/`**: Always check the injected `index.md` summary first, then use `read`, `grep`, `find`, or `ls` on `notes/*.md` for details instead of guessing.
-3. **Maintain personal notes (`notes/` + `index.md`)**: Store durable environment facts, runbooks, and investigation conclusions in `notes/<topic>.md` (updating stale facts in place rather than appending logs), and keep `index.md` concise with one-line summaries pointing to each note.
-4. **Save progress before sleeping**: Before scheduling a `follow_up` wake or ending an in-progress investigation, call `checkpoint_save` with a concise `summary` and optional `waiting_for` condition.
-5. **Enter repositories explicitly**: Use `workspace_enter` (`read_only` for inspection, `isolated_worktree` for edits) before reading or modifying code inside a configured repository.
+## Attention & Notification Bar
+- Stay quiet by default on routine background checks; interrupt me only for actionable failures, regressions, blocked work, or explicitly requested follow-ups.
+- Lead notifications with the concrete conclusion, impact, and file or command evidence before background context.
+
+## Working & Memory Preferences
+- Consult `index.md` for existing runbooks and environment notes under `notes/` before starting cold investigation, and revise `notes/<topic>.md` in place when durable facts change.
+- Leave crisp `checkpoint_save` handoffs before sleeping on async dependencies, and keep repository edits isolated via `workspace_enter` so changes are easy to review or `pi attach`.
 ";
 
 const DEFAULT_INDEX_TEMPLATE: &str = "\
