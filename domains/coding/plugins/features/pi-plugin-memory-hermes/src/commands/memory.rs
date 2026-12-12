@@ -764,7 +764,7 @@ Keep it light. This should feel like a friendly chat, not a form."#;
 
 const LEARN_GUIDE: &str = r#"Pi Hermes Memory
 
-Stores profile-scoped facts in MEMORY.md, USER.md, and failures.md. Repository instructions belong in HERMES.md or AGENTS.md; repository procedures belong in trusted .hermes/skills or .agents/skills directories. The SQLite database mirrors durable memory and indexes prior sessions for memory_search and session_search.
+Stores profile-scoped facts in MEMORY.md, USER.md, and failures.md. Repository instructions belong in AGENTS.md; repository procedures belong in trusted .hermes/skills or .agents/skills directories. The SQLite database mirrors durable memory and indexes prior sessions for memory_search and session_search.
 
 Tools: memory(action='add'), memory(action='replace'), memory(action='remove'), memory_search, session_search, skill_manage.
 

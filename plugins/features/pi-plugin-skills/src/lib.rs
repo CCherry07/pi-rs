@@ -12,7 +12,7 @@ use pi_plugin::{
 };
 use pi_utils::{
     frontmatter::{FrontmatterStatus, parse_frontmatter},
-    path::{absolute_from_current_dir as absolute, slash_path},
+    path::absolute_from_current_dir as absolute,
     text::escape_xml,
 };
 use serde::{Deserialize, Serialize};
@@ -768,12 +768,15 @@ fn render_skill_invocation(skill: &SkillInfo, arguments: &str) -> String {
             skill.content
         ),
         SkillOrigin::File { path } => {
-            let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let base_dir = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
             format!(
                 "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
                 skill.name,
-                slash_path(path),
-                slash_path(base_dir),
+                path.display(),
+                base_dir.display(),
                 skill.content
             )
         }
@@ -1912,7 +1915,7 @@ fn format_skills_for_prompt(
             "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
             escape_xml(&skill.name),
             escape_xml(&skill.description),
-            escape_xml(&slash_path(path))
+            escape_xml(&path.to_string_lossy())
         );
         prompt.push_str(&entry);
         contributions.push(pi_core::PromptContribution {
@@ -2118,6 +2121,16 @@ mod tests {
             render_skill_invocation(&skill, "Check errors."),
             "<skill name=\"inspect\" location=\"/project/.pi/skills/inspect/SKILL.md\">\nReferences are relative to /project/.pi/skills/inspect.\n\nUse inspection tools.\n</skill>\n\nCheck errors."
         );
+
+        let backslash_skill = SkillInfo::from_file(
+            "inspect",
+            "Inspect things",
+            r"/project/.pi/skills/inspect\v1/SKILL.md",
+            "Use inspection tools.",
+        );
+        let rendered = render_skill_invocation(&backslash_skill, "");
+        assert!(rendered.contains(r#"location="/project/.pi/skills/inspect\v1/SKILL.md""#));
+        assert!(rendered.contains(r"References are relative to /project/.pi/skills/inspect\v1."));
     }
 
     #[test]

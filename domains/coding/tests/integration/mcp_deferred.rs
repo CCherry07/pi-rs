@@ -297,13 +297,10 @@ fn assert_initial_discovery_prompt(request: &Value) {
     assert!(!prompt.contains("Reference collection guidance."));
 }
 
-fn assert_loaded_instructions(request: &Value) {
-    assert_eq!(
-        system_prompt(request)
-            .matches("Reference collection guidance.")
-            .count(),
-        1,
-        "active namespace instructions occur once in each provider request"
+fn assert_no_namespace_instructions(request: &Value) {
+    assert!(
+        !system_prompt(request).contains("Reference collection guidance."),
+        "ToolNamespace.instructions must never be injected into provider system prompts"
     );
 }
 
@@ -388,9 +385,24 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
             .any(|item| item.name == SEARCH && item.tokens > 0)
     );
     assert!(
-        mcp.items
+        !mcp.items
             .iter()
             .any(|item| item.name.ends_with(" instructions"))
+    );
+    assert!(
+        fixture
+            .session
+            .current()
+            .snapshot()
+            .agent
+            .messages
+            .iter()
+            .any(|message| matches!(
+                message,
+                Message::System(system)
+                    if system.sections.iter().any(|(name, value)| name == "mcp_servers" && value.is_some())
+            )),
+        "mcp_servers must be persisted as a structured SystemMessage section"
     );
     assert!(
         !budget
@@ -418,7 +430,7 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         assert!(declares(&script.requests[1], SEARCH));
         assert_initial_discovery_prompt(&script.requests[0]);
         for request in &script.requests[1..] {
-            assert_loaded_instructions(request);
+            assert_no_namespace_instructions(request);
         }
         assert!(
             script
@@ -505,7 +517,7 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     {
         let script = fixture.script.lock().unwrap();
         assert!(declares(&script.requests[0], SEARCH));
-        assert_loaded_instructions(&script.requests[0]);
+        assert_no_namespace_instructions(&script.requests[0]);
     }
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 2);
 
@@ -532,7 +544,23 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         let script = fixture.script.lock().unwrap();
         assert!(!declares(&script.requests[0], SEARCH));
         assert!(!system_prompt(&script.requests[0]).contains("Reference collection guidance."));
+        assert!(!system_prompt(&script.requests[0]).contains("<mcp_servers>"));
     }
+    assert!(
+        fixture
+            .session
+            .current()
+            .snapshot()
+            .agent
+            .messages
+            .iter()
+            .any(|message| matches!(
+                message,
+                Message::System(system)
+                    if system.sections.contains(&("mcp_servers".into(), None))
+            )),
+        "hiding indirect MCP server must emit (\"mcp_servers\", None) removal delta"
+    );
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 2);
     assert!(
         fs::read_to_string(&session_path)
@@ -592,7 +620,7 @@ async fn ready_deferred_resource_only_servers_load_shared_tools_on_demand() {
         assert!(declares(&script.requests[3], "read_mcp_resource"));
         assert_initial_discovery_prompt(&script.requests[0]);
         for request in &script.requests[1..] {
-            assert_loaded_instructions(request);
+            assert_no_namespace_instructions(request);
         }
     }
     {

@@ -417,11 +417,36 @@ impl Plugin for WorkspacePlugin {
         }
         contributions.extend(context_contributions);
 
-        if sections.is_empty() {
+        let suffix = sections.join("\n\n");
+        if let Some(state) = &event.prompt_state {
+            if let Some(next_state) = state
+                .set_section("workspace", (!suffix.is_empty()).then_some(suffix.as_str()))
+                .map_err(PluginError::Failure)?
+            {
+                return Ok(BeforeAgentStartPatch {
+                    prompt_state: Some(next_state),
+                    prompt_contributions: if state.is_explicitly_forced() {
+                        Vec::new()
+                    } else {
+                        contributions
+                    },
+                    ..BeforeAgentStartPatch::default()
+                });
+            }
+            if state.is_explicitly_forced() || suffix.is_empty() {
+                return Ok(BeforeAgentStartPatch::default());
+            }
+            return Ok(BeforeAgentStartPatch {
+                prompt_state: Some(state.with_transient_suffix(suffix)),
+                prompt_contributions: contributions,
+                ..BeforeAgentStartPatch::default()
+            });
+        }
+
+        if suffix.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
         }
 
-        let suffix = sections.join("\n\n");
         let system_prompt = if event.system_prompt.is_empty() {
             suffix
         } else {

@@ -16,7 +16,6 @@ use pi::{
     SystemPromptRenderer,
 };
 use pi_core::Environment;
-use pi_utils::path::slash_path;
 use pi_workspace::CodingContextExt;
 use serde_json::value::RawValue;
 
@@ -121,14 +120,16 @@ impl SystemPromptFactory for CodingSystemPrompt {
         let contributions = options
             .context_files
             .iter()
-            .map(|file| pi_core::PromptContribution {
-                category: pi_core::ContextCategory::MemoryFiles,
-                name: slash_path(&file.path),
-                text: format!(
-                    "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                    slash_path(&file.path),
-                    file.content
-                ),
+            .map(|file| {
+                let path = file.path.to_string_lossy();
+                pi_core::PromptContribution {
+                    category: pi_core::ContextCategory::MemoryFiles,
+                    name: path.as_ref().to_owned(),
+                    text: format!(
+                        "<project_instructions path=\"{path}\">\n{}\n</project_instructions>",
+                        file.content
+                    ),
+                }
             })
             .collect();
         let mut prepared = PreparedSystemPrompt::new(CodingPromptRenderer(options));
@@ -203,13 +204,16 @@ pub(crate) fn render_options(options: BuildSystemPromptOptions) -> Result<Prompt
         &options.selected_tools,
         &options.hidden_tools,
     );
+    let (sections, transcript_sections) = if options.force_system_prompt.is_some() {
+        (None, build_system_prompt_sections(&options).ok())
+    } else {
+        let built = build_system_prompt_sections(&options)?;
+        (Some(built.clone()), Some(built))
+    };
     Ok(PromptOutput {
         system_prompt: build_system_prompt(&options)?,
-        sections: if options.force_system_prompt.is_some() {
-            None
-        } else {
-            Some(build_system_prompt_sections(&options)?)
-        },
+        sections,
+        transcript_sections,
         active_tools: Some(options.selected_tools.clone()),
         forced: options.force_system_prompt.is_some(),
         contributions: skills.contributions,

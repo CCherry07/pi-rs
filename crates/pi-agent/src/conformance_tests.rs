@@ -2137,3 +2137,86 @@ async fn context_accounting_measures_final_request_without_duplicate_or_omitted_
     agent.replace_context_messages(Vec::new()).unwrap();
     assert!(agent.context_request_usage().is_none());
 }
+
+struct NamespacedEchoTool;
+
+#[async_trait]
+impl Tool for NamespacedEchoTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "mcp__docs__search".into(),
+            label: "mcp__docs__search".into(),
+            description: "Search docs".into(),
+            parameters: raw_json(r#"{"type":"object","properties":{}}"#),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _context: ToolContext,
+        _id: ToolCallId,
+        _input: Arc<RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::text("ok"))
+    }
+}
+
+struct NamespacedToolPlugin;
+
+#[pi_plugin::plugin]
+impl Plugin for NamespacedToolPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("namespaced-tool-plugin")
+    }
+
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        context.register_tool_with_discovery(
+            Arc::new(NamespacedEchoTool),
+            pi_plugin::ToolDiscovery {
+                origin: pi_plugin::ToolOrigin::Mcp,
+                exposure: pi_plugin::ToolExposure::Direct,
+                namespace: Some(pi_plugin::ToolNamespace {
+                    name: "mcp__docs".into(),
+                    aliases: vec!["docs".into()],
+                    description: Some("Documentation server".into()),
+                    instructions: Some("Never leak into system prompt.".into()),
+                }),
+            },
+        )
+    }
+}
+
+#[tokio::test]
+async fn namespace_instructions_are_not_injected_into_system_prompt_or_context_usage() {
+    let (agent, provider) = build_agent(
+        [ScriptedTurn::Text("answer".into())],
+        vec![Arc::new(NamespacedToolPlugin)],
+        AgentOptions {
+            system_prompt: "base system prompt".into(),
+            active_tools: vec!["mcp__docs__search".into()],
+            ..AgentOptions::default()
+        },
+    );
+    agent.prompt("hello").await.unwrap();
+    let captured_request = &provider.requests()[0];
+    assert_eq!(captured_request.system_prompt, "base system prompt");
+    assert!(
+        !captured_request
+            .system_prompt
+            .contains("Instructions for tools in namespace")
+    );
+    let usage = agent.context_request_usage().expect("usage recorded");
+    assert!(
+        !usage
+            .categories
+            .iter()
+            .flat_map(|c| &c.items)
+            .any(|i| i.name.contains("instructions"))
+    );
+}

@@ -540,6 +540,17 @@ async fn owner_session_starts_in_personal_home_promotes_lazily_to_isolated_workt
             && first_owner_req.contains("Avoid using `codemode` for routine read-only checks"),
         "expected Owner unattended guidance in system prompt, got: {first_owner_req}"
     );
+    let daemon_journal = fs::read_to_string(
+        outcome2
+            .session_file
+            .as_ref()
+            .expect("persisted daemon session file"),
+    )
+    .unwrap();
+    assert!(
+        !daemon_journal.contains("docs/tui.md") && !daemon_journal.contains("\"sections\""),
+        "daemon journals must not persist un-reshaped TUI CodingSystemPrompt sections"
+    );
 
     // 3. Create a second clean worktree; `prune_clean_idle(0)` must prune the clean one
     //    while preserving the dirty worktree!

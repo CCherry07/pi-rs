@@ -506,7 +506,6 @@ impl GenerationComponents<'_> {
 
         let mut resources = ResourceLoaderOptions::new(&config.cwd, &config.agent_dir);
         resources.project_trusted = project_trusted;
-        resources.include_hermes_context = memory_enabled;
 
         let active_tools = initial_configured_tools(config, settings, features, memory_enabled);
 

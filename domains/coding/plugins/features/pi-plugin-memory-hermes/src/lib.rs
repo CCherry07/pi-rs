@@ -319,15 +319,24 @@ impl Plugin for HermesMemoryPlugin {
                 "\n\nThis inherited memory context is read-only in this subagent. Durable memory changes belong to the parent session.",
             );
         }
-        Ok(if addition.is_empty() {
-            BeforeAgentStartPatch::default()
-        } else {
-            BeforeAgentStartPatch {
-                prompt_state: None,
-                prompt_contributions,
-                system_prompt: Some(format!("{}\n\n{addition}", event.system_prompt)),
-                messages: Vec::new(),
+        if addition.is_empty() {
+            return Ok(BeforeAgentStartPatch::default());
+        }
+        if let Some(state) = &event.prompt_state {
+            if state.is_explicitly_forced() {
+                return Ok(BeforeAgentStartPatch::default());
             }
+            return Ok(BeforeAgentStartPatch {
+                prompt_state: Some(state.with_transient_suffix(addition)),
+                prompt_contributions,
+                ..BeforeAgentStartPatch::default()
+            });
+        }
+        Ok(BeforeAgentStartPatch {
+            prompt_state: None,
+            prompt_contributions,
+            system_prompt: Some(format!("{}\n\n{addition}", event.system_prompt)),
+            messages: Vec::new(),
         })
     }
 

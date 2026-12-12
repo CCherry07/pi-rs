@@ -148,7 +148,7 @@ pub(crate) fn render_context_files(
     blocks.push("Project-specific instructions and guidelines:".to_owned());
 
     for file in files {
-        let display_path = file.path.to_string_lossy().replace('\\', "/");
+        let display_path = file.path.to_string_lossy().into_owned();
         let rendered = format!(
             "<project_instructions path=\"{display_path}\">\n{}\n</project_instructions>",
             file.content
@@ -167,7 +167,7 @@ pub(crate) fn render_context_files(
 pub(crate) fn render_workspace_instructions(
     file: &WorkspaceContextFile,
 ) -> (String, PromptContribution) {
-    let display_path = file.path.to_string_lossy().replace('\\', "/");
+    let display_path = file.path.to_string_lossy().into_owned();
     let rendered = format!(
         "<workspace_instructions path=\"{display_path}\">\n{}\n</workspace_instructions>",
         file.content
@@ -186,11 +186,42 @@ pub(crate) fn render_lazy_context_files(root_name: &str, files: &[WorkspaceConte
         "Loaded repository instructions for workspace root \"{root_name}\":"
     ));
     for file in files {
-        let display_path = file.path.to_string_lossy().replace('\\', "/");
+        let display_path = file.path.to_string_lossy();
         blocks.push(format!(
             "<project_instructions path=\"{display_path}\">\n{}\n</project_instructions>",
             file.content
         ));
     }
     blocks.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn context_and_workspace_renderers_preserve_native_path_separators() {
+        let file = WorkspaceContextFile {
+            path: PathBuf::from(r"C:\repo\AGENTS.md"),
+            content: "Follow rules.".into(),
+        };
+        let (rendered, contributions) = render_context_files(std::slice::from_ref(&file));
+        assert!(
+            rendered
+                .unwrap()
+                .contains(r#"<project_instructions path="C:\repo\AGENTS.md">"#)
+        );
+        assert_eq!(contributions[0].name, r"C:\repo\AGENTS.md");
+
+        let (ws_rendered, ws_contrib) = render_workspace_instructions(&WorkspaceContextFile {
+            path: PathBuf::from(r"C:\repo\WORKSPACE.md"),
+            content: "Workspace rules.".into(),
+        });
+        assert!(ws_rendered.contains(r#"<workspace_instructions path="C:\repo\WORKSPACE.md">"#));
+        assert_eq!(ws_contrib.name, r"C:\repo\WORKSPACE.md");
+
+        let lazy = render_lazy_context_files("secondary", &[file]);
+        assert!(lazy.contains(r#"<project_instructions path="C:\repo\AGENTS.md">"#));
+    }
 }

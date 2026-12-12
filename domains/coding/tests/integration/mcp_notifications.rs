@@ -456,11 +456,29 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
         .unwrap();
     assert!(Arc::ptr_eq(&published, &session.current()));
     assert_eq!(generations.load(Ordering::Acquire), 2);
+    assert_eq!(
+        active
+            .catalog()
+            .tool_infos()
+            .into_iter()
+            .find_map(|info| info.discovery.namespace.and_then(|ns| ns.instructions))
+            .as_deref(),
+        Some(INITIAL_GUIDANCE)
+    );
+    assert_eq!(
+        published
+            .catalog()
+            .tool_infos()
+            .into_iter()
+            .find_map(|info| info.discovery.namespace.and_then(|ns| ns.instructions))
+            .as_deref(),
+        Some(INITIAL_GUIDANCE)
+    );
     let requests = provider.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 3);
     for (index, request) in requests.iter().enumerate() {
         assert_inventory(&request.tools, index > 0);
-        assert!(request.system_prompt.contains(INITIAL_GUIDANCE));
+        assert!(!request.system_prompt.contains(INITIAL_GUIDANCE));
         assert!(!request.system_prompt.contains(NEXT_GUIDANCE));
     }
     let trace = http.remote.trace.borrow().clone();

@@ -92,36 +92,9 @@ pub(crate) fn estimate_request(
             + tool.parameters.get().len();
         add(category, tool.name.clone(), tokens(schema_bytes));
     }
-    let mut namespace_sources = Vec::new();
-    let mut namespaces = std::collections::HashSet::new();
-    for tool in &request.tools {
-        if let Some(info) = registries.tool_discovery(&tool.name)
-            && let Some(namespace) = &info.namespace
-            && namespaces.insert(&namespace.name)
-            && let Some(instructions) = namespace
-                .instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        {
-            namespace_sources.push(PromptContribution {
-                category: if info.origin == ToolOrigin::Mcp {
-                    McpTools
-                } else {
-                    SystemTools
-                },
-                name: format!("{} instructions", namespace.name),
-                text: format!(
-                    "\n\nInstructions for tools in namespace `{}`:\n{instructions}",
-                    namespace.name
-                ),
-            });
-        }
-    }
     let mut claimed = Vec::<std::ops::Range<usize>>::new();
     for source in contributions
         .iter()
-        .chain(namespace_sources.iter())
         .filter(|source| !source.text.is_empty())
     {
         let occurrence = system_prompt

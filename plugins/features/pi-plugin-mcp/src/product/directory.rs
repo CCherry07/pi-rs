@@ -80,22 +80,49 @@ pub(crate) fn prompt_patch(
     event: pi_plugin::BeforeAgentStartEvent,
     section: Option<&str>,
 ) -> pi_plugin::BeforeAgentStartPatch {
-    let mut prompt = event.system_prompt;
-    let base_length = prompt.len();
-    if let Some(section) = section {
-        prompt.push_str(&format!("\n\n<mcp_servers>\n{section}\n</mcp_servers>"));
+    let contributions = match section {
+        Some(text) => vec![pi_core::PromptContribution {
+            category: pi_core::ContextCategory::McpTools,
+            name: "MCP server directory".into(),
+            text: format!("<mcp_servers>\n{text}\n</mcp_servers>"),
+        }],
+        None => Vec::new(),
+    };
+    if let Some(state) = &event.prompt_state {
+        if let Ok(Some(next_state)) = state.set_section("mcp_servers", section) {
+            return pi_plugin::BeforeAgentStartPatch {
+                prompt_state: Some(next_state),
+                prompt_contributions: if state.is_explicitly_forced() {
+                    Vec::new()
+                } else {
+                    contributions
+                },
+                ..pi_plugin::BeforeAgentStartPatch::default()
+            };
+        }
+        if state.is_explicitly_forced() {
+            return pi_plugin::BeforeAgentStartPatch::default();
+        }
+        let Some(text) = section else {
+            return pi_plugin::BeforeAgentStartPatch::default();
+        };
+        return pi_plugin::BeforeAgentStartPatch {
+            prompt_state: Some(
+                state.with_transient_suffix(format!("<mcp_servers>\n{text}\n</mcp_servers>")),
+            ),
+            prompt_contributions: contributions,
+            ..pi_plugin::BeforeAgentStartPatch::default()
+        };
     }
+    let Some(text) = section else {
+        return pi_plugin::BeforeAgentStartPatch::default();
+    };
     pi_plugin::BeforeAgentStartPatch {
-        prompt_contributions: if section.is_some() {
-            vec![pi_core::PromptContribution {
-                category: pi_core::ContextCategory::McpTools,
-                name: "MCP server directory".into(),
-                text: prompt[base_length..].to_string(),
-            }]
-        } else {
-            Vec::new()
-        },
-        system_prompt: section.is_some().then_some(prompt),
+        prompt_contributions: contributions,
+        system_prompt: Some(format!(
+            "{}\n\n<mcp_servers>\n{text}\n</mcp_servers>",
+            event.system_prompt
+        )),
         ..pi_plugin::BeforeAgentStartPatch::default()
     }
 }
@@ -212,5 +239,53 @@ mod tests {
         .unwrap();
         assert!(utf16_len(&section) <= MAX_SECTION);
         assert!(section.contains("more servers; find their tools with searchTools()"));
+    }
+
+    #[test]
+    fn non_section_prompt_state_uses_transient_suffix_without_explicit_force() {
+        struct PlainResolver;
+        impl pi_plugin::SystemPromptResolver for PlainResolver {
+            fn render(
+                &self,
+                active_tools: &[String],
+                _options: Option<&std::sync::Arc<serde_json::value::RawValue>>,
+            ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+                Ok(pi_plugin::RenderedSystemPrompt {
+                    text: "base prompt".into(),
+                    options: std::sync::Arc::from(
+                        serde_json::value::RawValue::from_string("{}".into()).unwrap(),
+                    ),
+                    sections: None,
+                    transcript_sections: None,
+                    forced: false,
+                    active_tools: active_tools.to_vec(),
+                    hidden_tools: Vec::new(),
+                    contributions: Vec::new(),
+                })
+            }
+        }
+
+        let state =
+            pi_plugin::RunSystemPrompt::new(std::sync::Arc::new(PlainResolver), &[]).unwrap();
+        let patch = prompt_patch(
+            pi_plugin::BeforeAgentStartEvent {
+                system_prompt: state.text().into(),
+                prompt_state: Some(state),
+                input_messages: Vec::new(),
+                active_tools: Vec::new(),
+                provider_id: "test".into(),
+                model_id: "test".into(),
+            },
+            Some("MCP servers"),
+        );
+        let next = patch
+            .prompt_state
+            .expect("non-section prompt_state must update via transient overlay");
+        assert!(patch.system_prompt.is_none());
+        assert!(!next.is_explicitly_forced());
+        assert_eq!(
+            next.text(),
+            "base prompt\n\n<mcp_servers>\nMCP servers\n</mcp_servers>"
+        );
     }
 }

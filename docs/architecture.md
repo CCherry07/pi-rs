@@ -104,13 +104,13 @@ additions before rendering a resumed or reloaded session; rejected prompts do no
 recovery writes. Fresh isolated sessions use their inherited selection. Generic harnesses still
 perform no implicit resource discovery.
 Coding's private `prompt::CodingSystemPrompt` adapts its resource and prompt builders at this seam.
-It follows current Pi's section rendering and serialized options; plugin prompt hooks remain
-run-local. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
+It follows current Pi's section rendering, `AGENTS.*`/`CLAUDE.*` context discovery, native path display outside `<cwd>`, and serialized options; plugin prompt hooks remain
+run-local. Static section-capable plugins (`pi-plugin-mcp` `mcp_servers`, `pi-plugin-workspace` `workspace`, and parent-session `pi-plugin-subagents` `subagents`) mutate `options.sections` so their blocks participate in structured `SystemMessage.sections` diffing, while dynamic per-turn `HermesMemoryPlugin` blocks and assigned child-subagent profile specializations compose through non-persisted `RunSystemPrompt` transient overlays without suppressing downstream `options.sections` edits. `ToolNamespace.instructions` stays out of the system prompt. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
 10 tool declarations and 16 prompt scenarios. The checked-in fixture is exercised by Coding's
 `prompt::oracle_tests` without requiring Node during Cargo tests. Installation-specific documentation
-paths are normalized, not pointed at the upstream distribution. An opaque forced prompt bypasses
-section validation/rendering; a controller's run-local text replacement also updates the run prompt
-state so the next loadout render cannot silently undo it. This is not a new plugin lifecycle or a
+paths are normalized, not pointed at the upstream distribution. An explicit forced prompt bypasses
+primary section rendering while still diffing underlying valid `transcript_sections` into the session transcript; a controller's run-local text replacement also updates the run prompt
+state and clears transient overlays so neither the next loadout render nor trailing hooks can silently undo it. This is not a new plugin lifecycle or a
 claim that optional Rust product extensions or every provider request are identical to Pi.
 
 `crates/pi/tests/dependency_graph.rs` enforces the production dependency boundary for
@@ -361,7 +361,7 @@ ephemeral Agents inherit it; same-directory new-session replacements retain it, 
 different cwd creates a single-root environment. Schedules save their workspace and only claim work
 from a session with that environment. For multi-root sessions, SDK's factory-backed workspace
 prompt plugin contributes only the working directory, root names and paths, and the relative-path
-rule through `before_agent_start`, without mutating reusable base prompts. Values are quoted;
+rule through `before_agent_start` (writing `options.sections["workspace"]` in section-capable Coding prompts and falling back to string concatenation for `SystemPrompt::Final`), without mutating reusable base prompts. Values are quoted;
 root identities, ownership, resource-loading policy, and filesystem-permission claims are omitted.
 The complete WorkspaceSpec remains available to the runtime and plugins.
 Settings, context, skills, MCP, and native plugin discovery still start at the execution directory;
@@ -2154,9 +2154,8 @@ the repository root. The user-level `~/.agents/skills` root is always trusted. T
 uses the decision to gate project `.pi` prompt files, project skill roots, project JavaScript
 settings/packages/extensions, and native plugin manifests. The Rust JavaScript PackageManager is
 called only after this decision and does not introduce a second trust store or prompt. As in Pi,
-`HERMES.md`, `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` context discovery is not gated by
-project trust, and trust is not a tool sandbox. Within one directory `HERMES.md` wins the context
-candidate selection, matching the Hermes project-context boundary.
+`AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` context discovery is not gated by
+project trust, and trust is not a tool sandbox.
 
 Filesystem tool paths follow Pi's `resolveToCwd` behavior. Relative paths resolve from the active
 cwd, while absolute paths, `~` paths, `file://` URLs, and parent-relative paths may address files
@@ -3860,7 +3859,7 @@ directories, and appended via `before_agent_start` ahead of memory blocks withou
 `SYSTEM.md`). Their contents are frozen at session start and appended to the
 effective prompt; writes update files but not that session's frozen prompt. The unified `memory`
 tool supports add/replace/remove and atomic operation batches, targeting memory (default) or user.
-It never selects a project target from cwd: repository-owned instructions belong in `HERMES.md` or
+It never selects a project target from cwd: repository-owned instructions belong in
 `AGENTS.md`, while repository procedures belong in trusted repo-local skills.
 Defaults are 2,200/1,375 Unicode characters. Capacity errors return the current entries so the
 calling Agent can consolidate and retry without launching another Agent. Following Hermes's

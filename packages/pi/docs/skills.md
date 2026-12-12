@@ -33,7 +33,7 @@ decision or CLI flag decides otherwise. Use `--approve` / `-a` or `--no-approve`
 run-local override.
 
 `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` context discovery is independent of
-project trust. Enabling memory also permits the optional `HERMES.md` context source and discovers
+project trust. Enabling memory also discovers
 trusted repository `.hermes/skills`. Trusted repositories may also provide `.agents/skills` from
 `cwd` up to the Git root; user skills under `~/.agents/skills` are always supported.
 

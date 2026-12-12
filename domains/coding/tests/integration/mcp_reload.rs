@@ -355,17 +355,26 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
             .filter_map(|message| message["content"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(
-            prompt.matches("Fixture guidance for").count(),
-            usize::from(expected.is_some())
+        assert!(
+            !prompt.contains("Fixture guidance for"),
+            "ToolNamespace.instructions must not enter provider system prompts"
         );
-        if let Some(expected) = expected {
-            assert!(
-                prompt.contains(expected),
-                "missing current server instructions"
-            );
-            assert!(prompt.contains("namespace `mcp__fixture`"));
-        }
+        assert!(!prompt.contains("namespace `mcp__fixture`"));
+        let cached = fixture
+            .session
+            .current()
+            .catalog()
+            .tool_infos()
+            .into_iter()
+            .find_map(|info| {
+                let ns = info.discovery.namespace?;
+                (ns.name == "mcp__fixture").then_some(ns.instructions)?
+            });
+        assert_eq!(
+            cached.as_deref(),
+            expected,
+            "unexpected cached MCP namespace instructions"
+        );
     };
 
     let pi_session::PromptOutcome::Agent(outcome) = fixture

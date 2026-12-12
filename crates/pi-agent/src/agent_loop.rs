@@ -729,7 +729,50 @@ async fn stream_assistant_response(
         &mut request_messages,
         &loadout.hidden_tools,
     );
-    let mut request_messages: Vec<Message> = config
+    if let Some(prompt) = &config.prompt_state
+        && prompt.is_forced()
+    {
+        if prompt.has_sections() {
+            let current_tools = pi_core::SystemMessage::current_tools(&request_messages);
+            let timestamp_ms = request_messages
+                .iter()
+                .find_map(|message| match message {
+                    Message::System(system) => Some(system.timestamp_ms),
+                    _ => None,
+                })
+                .unwrap_or_else(now_ms);
+            let head = pi_core::SystemMessage {
+                content: if prompt.text().is_empty() {
+                    Vec::new()
+                } else {
+                    pi_core::SystemMessage::text(prompt.text(), timestamp_ms).content
+                },
+                sections: Vec::new(),
+                tools_added: (!current_tools.is_empty()).then_some(current_tools),
+                tools_removed: None,
+                timestamp_ms,
+            };
+            request_messages.retain(|message| !matches!(message, Message::System(_)));
+            request_messages.insert(0, Message::System(head));
+        } else {
+            request_messages.retain_mut(|message| match message {
+                Message::System(system) => {
+                    system.content.clear();
+                    system.sections.clear();
+                    system
+                        .tools_added
+                        .as_ref()
+                        .is_some_and(|tools| !tools.is_empty())
+                        || system
+                            .tools_removed
+                            .as_ref()
+                            .is_some_and(|tools| !tools.is_empty())
+                }
+                _ => true,
+            });
+        }
+    }
+    let request_messages: Vec<Message> = config
         .convert_to_llm
         .call(request_messages)
         .await
@@ -737,11 +780,8 @@ async fn stream_assistant_response(
         .map(|message| filter_blocked_images(message, config.block_images))
         .collect();
     let system_prompt = match &config.prompt_state {
-        Some(prompt) if prompt.is_forced() => {
-            request_messages.retain(|message| !matches!(message, Message::System(_)));
-            prompt.text()
-        }
         Some(prompt) if prompt.has_sections() => "",
+        Some(prompt) if prompt.is_forced() => prompt.text(),
         _ => &context.system_prompt,
     };
     let model_spec = registries
@@ -754,11 +794,7 @@ async fn stream_assistant_response(
     let request = ProviderRequest {
         model: config.model_id.clone(),
         model_spec,
-        system_prompt: crate::namespace_prompt::with_instructions(
-            system_prompt,
-            &registries,
-            &context.active_tools,
-        ),
+        system_prompt: system_prompt.to_string(),
         messages: request_messages,
         tools: loadout.tools,
         thinking_level: config.thinking_level,

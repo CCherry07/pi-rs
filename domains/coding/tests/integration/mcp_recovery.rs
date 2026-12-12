@@ -42,7 +42,7 @@ fn assert_spec(spec: &ToolSpec, changed: bool) {
     assert_eq!(spec.description, remote["description"].as_str().unwrap());
 }
 
-fn assert_guidance(request: &Value, replaced: bool) {
+fn assert_guidance(session: &pi_session::AgentSession, request: &Value, replaced: bool) {
     let prompt = request["messages"]
         .as_array()
         .unwrap()
@@ -51,13 +51,15 @@ fn assert_guidance(request: &Value, replaced: bool) {
         .filter_map(|message| message["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let (expected, absent) = if replaced {
-        (NEW_GUIDANCE, OLD_GUIDANCE)
-    } else {
-        (OLD_GUIDANCE, NEW_GUIDANCE)
-    };
-    assert_eq!(prompt.matches(expected).count(), 1, "{prompt}");
-    assert!(!prompt.contains(absent), "{prompt}");
+    assert!(!prompt.contains(OLD_GUIDANCE), "{prompt}");
+    assert!(!prompt.contains(NEW_GUIDANCE), "{prompt}");
+    let expected = if replaced { NEW_GUIDANCE } else { OLD_GUIDANCE };
+    let registries = session.catalog().registries();
+    let actual = registries
+        .tool_discovery(TOOL)
+        .and_then(|d| d.namespace.as_ref())
+        .and_then(|ns| ns.instructions.as_deref());
+    assert_eq!(actual, Some(expected));
 }
 
 fn assert_single_pair(messages: &[Message], stale: bool) {
@@ -146,7 +148,7 @@ async fn recovery_case(changed: bool) {
     assert!(Arc::ptr_eq(&active, &fixture.session.current()));
     assert_eq!(fixture.generations.load(Ordering::Acquire), 1);
     assert!(fixture.snapshot().executions.is_empty());
-    assert_guidance(&fixture.snapshot().requests[0], false);
+    assert_guidance(&active, &fixture.snapshot().requests[0], false);
     fixture.expire.add_permits(1);
 
     // The provider continuation can start only after the logical operation has
@@ -205,7 +207,7 @@ async fn recovery_case(changed: bool) {
         trace.requests[0]["tools"], trace.requests[1]["tools"],
         "active provider declaration stays frozen through recovery"
     );
-    assert_guidance(&trace.requests[1], false);
+    assert_guidance(&active, &trace.requests[1], false);
     assert!(!active.is_idle());
     assert_eq!(active.catalog().tool_specs(), specs);
     assert!(Arc::ptr_eq(&active, &fixture.session.current()));
@@ -279,7 +281,7 @@ async fn recovery_case(changed: bool) {
         specs,
         "retained generation remains frozen"
     );
-    assert_guidance(&fixture.snapshot().requests[2], true);
+    assert_guidance(&replacement, &fixture.snapshot().requests[2], true);
     tokio::time::timeout(TIMEOUT, replacement.prompt("second idle: describe only"))
         .await
         .unwrap()
@@ -296,7 +298,7 @@ async fn recovery_case(changed: bool) {
     assert_eq!(final_trace.lists.len(), 2);
     assert_eq!(final_trace.attempts.len(), expected_attempts.len());
     assert_eq!(final_trace.executions.len(), usize::from(!changed));
-    assert_guidance(&final_trace.requests[3], true);
+    assert_guidance(&replacement, &final_trace.requests[3], true);
     let new_tool = final_trace.requests[2]["tools"]
         .as_array()
         .unwrap()

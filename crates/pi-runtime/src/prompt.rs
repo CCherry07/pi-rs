@@ -116,6 +116,7 @@ pub struct PromptOutput {
     /// Domain-defined, serialized inspection data, for example JS extension queries.
     pub options: Option<Arc<RawValue>>,
     pub sections: Option<Vec<(String, String)>>,
+    pub transcript_sections: Option<Vec<(String, String)>>,
     pub active_tools: Option<Vec<String>>,
     pub forced: bool,
     pub contributions: Vec<pi_core::PromptContribution>,
@@ -256,12 +257,16 @@ impl GenerationPromptResolver {
             }
             let mut contributions = self.prompt.prompt_contributions.clone();
             contributions.extend(output.contributions);
+            let transcript_sections = output
+                .transcript_sections
+                .or_else(|| output.sections.clone());
             return Ok(pi_plugin::RenderedSystemPrompt {
                 text: output.system_prompt,
                 options: output.options.unwrap_or_else(|| {
                     pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
                 }),
                 sections: output.sections,
+                transcript_sections,
                 forced: output.forced,
                 active_tools: selection,
                 hidden_tools: loadout.hidden_tools,

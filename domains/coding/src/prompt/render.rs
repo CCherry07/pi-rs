@@ -217,19 +217,24 @@ fn build_rules(options: &BuildSystemPromptOptions, selected: &[&str]) -> String 
 
 fn documentation_prompt(options: &BuildSystemPromptOptions) -> String {
     let root = documentation_root();
-    let readme = slash_path(
-        options
-            .readme_path
-            .as_ref()
-            .unwrap_or(&root.join("README.md")),
-    );
-    let docs = slash_path(options.docs_path.as_ref().unwrap_or(&root.join("docs")));
-    let examples = slash_path(
-        options
-            .examples_path
-            .as_ref()
-            .unwrap_or(&root.join("examples")),
-    );
+    let default_readme = root.join("README.md");
+    let default_docs = root.join("docs");
+    let default_examples = root.join("examples");
+    let readme = options
+        .readme_path
+        .as_deref()
+        .unwrap_or(&default_readme)
+        .to_string_lossy();
+    let docs = options
+        .docs_path
+        .as_deref()
+        .unwrap_or(&default_docs)
+        .to_string_lossy();
+    let examples = options
+        .examples_path
+        .as_deref()
+        .unwrap_or(&default_examples)
+        .to_string_lossy();
     format!(
         "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: {readme}\n- Additional docs: {docs}\n- Examples: {examples} (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
     )
@@ -240,7 +245,7 @@ fn render_project_context(files: &[ContextFile]) -> String {
         .chain(files.iter().map(|file| {
             format!(
                 "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                slash_path(&file.path),
+                file.path.to_string_lossy(),
                 file.content
             )
         }))

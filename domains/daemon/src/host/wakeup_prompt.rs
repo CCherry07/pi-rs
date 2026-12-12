@@ -347,18 +347,51 @@ impl Plugin for DaemonSessionPlugin {
             }
         }
 
-        let reshaped_base = reshape_base_system_prompt_for_daemon(&event.system_prompt, is_dream);
-        if reshaped_base.is_empty() && self.frozen_prefix.is_empty() && sections.is_empty() {
-            return Ok(BeforeAgentStartPatch::default());
+        let frozen_prefix = Arc::clone(&self.frozen_prefix);
+        let compose = move |base: &str| {
+            let reshaped_base = reshape_base_system_prompt_for_daemon(base, is_dream);
+            if reshaped_base.is_empty() && frozen_prefix.is_empty() && sections.is_empty() {
+                return String::new();
+            }
+            let mut parts = Vec::with_capacity(1 + frozen_prefix.len() + sections.len());
+            if !reshaped_base.is_empty() {
+                parts.push(reshaped_base);
+            }
+            parts.extend(frozen_prefix.iter().cloned());
+            parts.extend(sections.iter().cloned());
+            parts.join("\n\n")
+        };
+
+        if let Some(state) = &event.prompt_state {
+            if state.is_explicitly_forced() {
+                let system_prompt = compose(&event.system_prompt);
+                let next_state = if system_prompt.is_empty() {
+                    state.clone().without_section_updates()
+                } else {
+                    state
+                        .clone()
+                        .without_section_updates()
+                        .with_text(system_prompt)
+                };
+                return Ok(BeforeAgentStartPatch {
+                    prompt_state: Some(next_state),
+                    ..BeforeAgentStartPatch::default()
+                });
+            }
+            return Ok(BeforeAgentStartPatch {
+                prompt_state: Some(state.with_transient_transform(
+                    "daemon:wakeup",
+                    true,
+                    Arc::new(compose),
+                )),
+                ..BeforeAgentStartPatch::default()
+            });
         }
 
-        let mut parts = Vec::with_capacity(1 + self.frozen_prefix.len() + sections.len());
-        if !reshaped_base.is_empty() {
-            parts.push(reshaped_base);
+        let system_prompt = compose(&event.system_prompt);
+        if system_prompt.is_empty() {
+            return Ok(BeforeAgentStartPatch::default());
         }
-        parts.extend(self.frozen_prefix.iter().cloned());
-        parts.extend(sections);
-        let system_prompt = parts.join("\n\n");
         Ok(BeforeAgentStartPatch {
             system_prompt: Some(system_prompt),
             ..BeforeAgentStartPatch::default()

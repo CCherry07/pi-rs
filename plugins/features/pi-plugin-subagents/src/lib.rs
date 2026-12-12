@@ -178,9 +178,9 @@ impl Plugin for SubagentsPlugin {
         event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
         let session_id = context.session.id()?;
-        let active_tools = context.session.active_tools()?;
         self.runtime
             .bind_session(session_id.clone(), context.session.clone());
+        let has_spawn_agent = event.active_tools.iter().any(|tool| tool == "spawn_agent");
         let assignment =
             if let Some((agent_id, profile)) = self.runtime.assignment_for_session(&session_id) {
                 Some((agent_id, profile))
@@ -196,7 +196,25 @@ impl Plugin for SubagentsPlugin {
                     })?;
                 Some((run_id.to_string(), profile))
             } else {
-                if !active_tools.iter().any(|tool| tool == "spawn_agent") {
+                if let Some(state) = &event.prompt_state {
+                    if let Some(next_state) = state
+                        .set_section("subagents", has_spawn_agent.then_some(PARENT_GUIDANCE))
+                        .map_err(PluginError::Failure)?
+                    {
+                        return Ok(BeforeAgentStartPatch {
+                            prompt_state: Some(next_state),
+                            ..BeforeAgentStartPatch::default()
+                        });
+                    }
+                    if state.is_explicitly_forced() || !has_spawn_agent {
+                        return Ok(BeforeAgentStartPatch::default());
+                    }
+                    return Ok(BeforeAgentStartPatch {
+                        prompt_state: Some(state.with_transient_suffix(PARENT_GUIDANCE)),
+                        ..BeforeAgentStartPatch::default()
+                    });
+                }
+                if !has_spawn_agent {
                     return Ok(BeforeAgentStartPatch::default());
                 }
                 return Ok(BeforeAgentStartPatch {
@@ -207,19 +225,36 @@ impl Plugin for SubagentsPlugin {
                 });
             };
         let (agent_id, profile) = assignment.expect("assigned child");
-        let mut prompt = specialized_system_prompt(&event.system_prompt, &profile);
-        prompt.push_str("\n\n");
-        prompt.push_str(&format!(
-            "Collaboration identity: your exact agent id is {agent_id}. Use send_message with target \"parent\" to report information without ending your task. Use wait_agent only when your task genuinely depends on another agent or a parent message."
-        ));
-        if profile.allow_nested_subagents && active_tools.iter().any(|tool| tool == "spawn_agent") {
+        let transform_id = format!("subagent:{agent_id}");
+        let specialize = move |base: &str| {
+            let mut prompt = specialized_system_prompt(base, &profile);
             prompt.push_str("\n\n");
-            prompt.push_str(PARENT_GUIDANCE);
+            prompt.push_str(&format!(
+                "Collaboration identity: your exact agent id is {agent_id}. Use send_message with target \"parent\" to report information without ending your task. Use wait_agent only when your task genuinely depends on another agent or a parent message."
+            ));
+            if profile.allow_nested_subagents && has_spawn_agent {
+                prompt.push_str("\n\n");
+                prompt.push_str(PARENT_GUIDANCE);
+            }
+            prompt
+        };
+        if let Some(state) = &event.prompt_state {
+            if state.is_explicitly_forced() {
+                return Ok(BeforeAgentStartPatch::default());
+            }
+            return Ok(BeforeAgentStartPatch {
+                prompt_state: Some(state.with_transient_transform(
+                    transform_id,
+                    true,
+                    Arc::new(specialize),
+                )),
+                ..BeforeAgentStartPatch::default()
+            });
         }
         Ok(BeforeAgentStartPatch {
             prompt_state: None,
             prompt_contributions: Vec::new(),
-            system_prompt: Some(prompt),
+            system_prompt: Some(specialize(&event.system_prompt)),
             messages: Vec::new(),
         })
     }
@@ -307,5 +342,79 @@ mod tests {
             timestamp_ms: 0,
         })];
         assert_eq!(marker_from_messages(&messages), None);
+    }
+
+    #[tokio::test]
+    async fn before_agent_start_respects_prior_hook_active_tools() {
+        struct DropSpawnAgentHook;
+
+        #[pi_plugin::plugin]
+        impl Plugin for DropSpawnAgentHook {
+            fn id(&self) -> PluginId {
+                PluginId::new("drop-spawn-agent")
+            }
+
+            async fn before_agent_start(
+                &self,
+                _context: AgentPluginContext,
+                event: BeforeAgentStartEvent,
+            ) -> Result<BeforeAgentStartPatch, PluginError> {
+                let next_state = event
+                    .prompt_state
+                    .as_ref()
+                    .unwrap()
+                    .with_active_tools(&[])
+                    .map_err(PluginError::Failure)?;
+                Ok(BeforeAgentStartPatch {
+                    prompt_state: Some(next_state),
+                    ..BeforeAgentStartPatch::default()
+                })
+            }
+        }
+
+        let scripted = pi_test_support::ScriptedProviderPlugin::scripted([
+            pi_test_support::ScriptedTurn::Text("ok".into()),
+        ]);
+        let provider = scripted.provider();
+        let access = Arc::new(pi_session::PiPluginContext::new(
+            pi_plugin::PresentationMode::Print,
+            pi_session::PluginContextBinding::new(),
+        ));
+        let runtime = pi_runtime::PiRuntime::builder()
+            .system_prompt(pi_runtime::SystemPrompt::dynamic(
+                |_: &pi_core::Environment| {
+                    Ok::<_, String>(pi_runtime::PreparedSystemPrompt::new(
+                        |_: pi_runtime::PromptContext<'_>| {
+                            Ok(pi_runtime::PromptOutput {
+                                system_prompt: "base".into(),
+                                ..pi_runtime::PromptOutput::default()
+                            })
+                        },
+                    ))
+                },
+            ))
+            .plugin_context(access.clone())
+            .plugin(DropSpawnAgentHook)
+            .plugin(SubagentsPlugin::new(SubagentRuntime::default()))
+            .provider(scripted)
+            .agent_options(pi_agent::AgentOptions {
+                active_tools: vec!["spawn_agent".into()],
+                ..pi_agent::AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = pi_session::AgentSession::create_ephemeral(
+            runtime,
+            pi_session::AgentSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+        access.bind_generation_session(session.clone());
+
+        session.prompt("hello").await.unwrap();
+        let request = &provider.requests()[0];
+        assert_eq!(request.system_prompt, "base");
+        assert!(!request.system_prompt.contains("Agent collaboration:"));
+        session.shutdown().await;
     }
 }

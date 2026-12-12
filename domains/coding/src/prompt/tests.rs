@@ -190,12 +190,25 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     stage.store(3, Ordering::SeqCst);
     session.prompt("force").await.unwrap();
     let request = provider.requests().last().unwrap().clone();
-    assert_eq!(request.system_prompt, "exact forced prompt");
-    assert!(
-        !request
+    assert!(request.system_prompt.is_empty());
+    assert_eq!(
+        SystemMessage::fold(&request.system_prompt, &request.messages),
+        "exact forced prompt"
+    );
+    assert_eq!(
+        request
             .messages
             .iter()
-            .any(|message| matches!(message, Message::System(_)))
+            .filter(|message| matches!(message, Message::System(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        SystemMessage::current_tools(&request.messages)
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["write"]
     );
     assert!(
         !std::fs::read_to_string(&path)
@@ -237,6 +250,135 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     assert!(request.system_prompt.is_empty());
     assert!(SystemMessage::fold("", &request.messages).contains("second addendum"));
     resumed.shutdown().await;
+}
+
+struct ForcedSectionDeltaDispatcher;
+
+#[async_trait::async_trait]
+impl pi_js_plugin::JsCallbackDispatcher for ForcedSectionDeltaDispatcher {
+    async fn invoke(
+        &self,
+        invocation: pi_js_plugin::JsInvocation,
+        _: pi_plugin::PluginContextHandle,
+    ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+        let mut options = invocation.payload["event"]["systemPromptOptions"].clone();
+        options["sections"]["forced_turn_delta"] = serde_json::json!("persisted behind force");
+        Ok(serde_json::json!({
+            "__systemPromptOptions": options,
+            "systemPrompt": "exact forced prompt"
+        }))
+    }
+}
+
+#[tokio::test]
+async fn forced_prompt_persists_underlying_section_deltas_without_persisting_forced_text() {
+    use pi::session::{AgentSession, AgentSessionOptions, CompactionSettings};
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("forced-sections.jsonl");
+    let manifest = serde_json::from_value(serde_json::json!({
+        "generationId": "forced-section-delta",
+        "agentPlugins": [{"id": "forced-section-delta", "hooks": [
+            {"name": "before_agent_start", "callbackId": "force"}
+        ]}]
+    }))
+    .unwrap();
+    let generation =
+        pi_js_plugin::JsPluginGeneration::prepare(manifest, Arc::new(ForcedSectionDeltaDispatcher))
+            .unwrap();
+    let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
+    let provider = plugin.provider();
+    let mut builder = PiRuntime::builder()
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(directory.path()),
+        ))
+        .provider(plugin)
+        .plugin(pi_plugin_read::ReadPlugin)
+        .agent_options(AgentOptions {
+            active_tools: vec!["read".into()],
+            ..Default::default()
+        })
+        .system_prompt(CodingSystemPrompt::default().into());
+    for js_plugin in generation.plugins() {
+        builder = builder.plugin_arc(js_plugin);
+    }
+    let session = AgentSession::create_with_spec(
+        builder.build().unwrap(),
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
+        AgentSessionOptions::default().compaction(CompactionSettings {
+            enabled: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    session.prompt("run forced").await.unwrap();
+
+    let request = provider.requests().last().unwrap().clone();
+    assert!(request.system_prompt.is_empty());
+    assert_eq!(
+        SystemMessage::fold(&request.system_prompt, &request.messages),
+        "exact forced prompt"
+    );
+    assert_eq!(
+        SystemMessage::current_tools(&request.messages)
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("exact forced prompt")
+    );
+    let snapshot = session.snapshot();
+    let persisted_system = snapshot
+        .agent
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::System(system) => Some(system),
+            _ => None,
+        })
+        .expect("underlying structured sections must still be persisted");
+    assert!(persisted_system.sections.contains(&(
+        "forced_turn_delta".into(),
+        Some("<forced_turn_delta>\npersisted behind force\n</forced_turn_delta>".into())
+    )));
+    session.shutdown().await;
+}
+
+#[test]
+fn only_cwd_normalizes_backslashes_while_docs_context_and_skills_preserve_native_paths() {
+    let options = BuildSystemPromptOptions {
+        cwd: r"C:\repo\project".into(),
+        readme_path: Some(r"C:\pi\README.md".into()),
+        docs_path: Some(r"C:\pi\docs".into()),
+        examples_path: Some(r"C:\pi\examples".into()),
+        context_files: vec![super::ContextFile {
+            path: r"C:\repo\project\AGENTS.md".into(),
+            content: "win rules".into(),
+        }],
+        skills: vec![pi::skills::SkillPromptEntry {
+            name: "win-skill".into(),
+            description: "Windows skill".into(),
+            file_path: r"C:\skills\win-skill\SKILL.md".into(),
+            base_dir: r"C:\skills\win-skill".into(),
+            source_info: serde_json::Value::Null,
+            disable_model_invocation: false,
+        }],
+        ..BuildSystemPromptOptions::default()
+    };
+    let rendered = super::build_system_prompt(&options).unwrap();
+    assert!(rendered.contains("<cwd>\nC:/repo/project\n</cwd>"));
+    assert!(rendered.contains(r"- Main documentation: C:\pi\README.md"));
+    assert!(rendered.contains(r"- Additional docs: C:\pi\docs"));
+    assert!(rendered.contains(r"- Examples: C:\pi\examples"));
+    assert!(rendered.contains(r#"<project_instructions path="C:\repo\project\AGENTS.md">"#));
+    assert!(rendered.contains(r"<location>C:\skills\win-skill\SKILL.md</location>"));
 }
 
 #[tokio::test]

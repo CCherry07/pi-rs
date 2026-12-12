@@ -823,3 +823,440 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
     );
     pi.sessions().shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and_multi_root_workspace()
+ {
+    use axum::response::IntoResponse;
+    use pi_core::Message;
+    use std::sync::Mutex;
+
+    let requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let router = axum::Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+                let id = &request["id"];
+                if id.is_null() {
+                    return axum::http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match request["method"].as_str().unwrap() {
+                    "server/discover" => {
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "Use initialize"}
+                        }))
+                        .into_response();
+                    }
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "compose-fixture", "version": "1"},
+                        "instructions": "Never injected namespace guidance."
+                    }),
+                    "tools/list" => json!({"tools": [
+                        {"name": "lookup", "description": "Lookup docs", "inputSchema": {"type": "object"}}
+                    ]}),
+                    method => panic!("unexpected MCP method {method}"),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let requests = Arc::clone(&requests);
+                move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        let user_texts = request["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|m| m["role"].as_str() == Some("user"))
+                            .filter_map(|m| m["content"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let has_tool_result = request["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|m| m["role"].as_str() == Some("tool"));
+                        requests.lock().unwrap().push(request);
+                        let (delta, finish_reason) =
+                            if user_texts.contains("DELEGATE_SCOUT_TURN") && !has_tool_result {
+                                (
+                                    json!({"role": "assistant", "tool_calls": [{
+                                        "index": 0,
+                                        "id": "spawn-scout-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "spawn_agent",
+                                            "arguments": json!({
+                                                "agent": "isolated-scout",
+                                                "task": "CHILD_SCOUT_TASK"
+                                            }).to_string()
+                                        }
+                                    }]}),
+                                    "tool_calls",
+                                )
+                            } else {
+                                (
+                                    json!({"role": "assistant", "content": "ok"}),
+                                    "stop",
+                                )
+                            };
+                        let chunk = json!({
+                            "id": "compose", "object": "chat.completion.chunk", "model": "fixture-model",
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                        });
+                        let end = json!({
+                            "id": "compose", "object": "chat.completion.chunk", "model": "fixture-model",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(root.path());
+    config.cwd = fs::canonicalize(&config.cwd).unwrap();
+    let extra_root = root.path().join("extra-repo");
+    fs::create_dir_all(&extra_root).unwrap();
+    let extra_root = fs::canonicalize(&extra_root).unwrap();
+    fs::write(config.cwd.join("AGENTS.md"), "PROJECT_CONTEXT_SENTINEL").unwrap();
+    fs::write(config.cwd.join("HERMES.md"), "IGNORED_HERMES_CONTEXT").unwrap();
+    fs::create_dir_all(config.agent_dir.join("pi-hermes-memory")).unwrap();
+    fs::write(
+        config.agent_dir.join("pi-hermes-memory/MEMORY.md"),
+        "DURABLE_HERMES_FACT",
+    )
+    .unwrap();
+    fs::create_dir_all(config.agent_dir.join("agents")).unwrap();
+    fs::write(
+        config.agent_dir.join("agents/isolated-scout.md"),
+        "---\nname: isolated-scout\ndescription: Isolated recon fixture\ntools: read, bash, tool_search\nsystemPromptMode: replace\ninheritProjectContext: false\ninheritSkills: true\n---\nYou are an isolated recon subagent fixture.\n",
+    )
+    .unwrap();
+    fs::write(
+        config.agent_dir.join("mcp.json"),
+        json!({"mcpServers": {"docs": {
+            "url": format!("{base}/mcp"),
+            "description": "Reference collection",
+            "exposure": "deferred"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        config.agent_dir.join("models.json"),
+        json!({"providers": {"features-fixture": {
+            "baseUrl": format!("{base}/v1"),
+            "api": "openai-completions",
+            "apiKey": "fixture-key",
+            "models": [{"id": "fixture-model", "contextWindow": 100000, "maxTokens": 1024}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    config.load_mcp_config = true;
+    let workspace = pi_coding::WorkspaceSpec::new(
+        vec![
+            pi_coding::WorkspaceRoot::external("primary", "project", &config.cwd),
+            pi_coding::WorkspaceRoot::external("extra", "extra-repo", &extra_root),
+        ],
+        pi_coding::WorkspaceRootId::new("primary"),
+        &config.cwd,
+    )
+    .unwrap()
+    .snapshot();
+    config.workspace = Some(workspace.clone());
+
+    struct MidChainForceOverride(Arc<std::sync::atomic::AtomicBool>);
+    #[pi_plugin::plugin]
+    impl pi_plugin::Plugin for MidChainForceOverride {
+        fn id(&self) -> PluginId {
+            PluginId::new("mid-chain-force-override")
+        }
+        async fn before_agent_start(
+            &self,
+            _: pi_plugin::AgentPluginContext,
+            _: BeforeAgentStartEvent,
+        ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(pi_plugin::BeforeAgentStartPatch {
+                    system_prompt: Some("EXACT_FORCED_OVERRIDE".into()),
+                    ..Default::default()
+                })
+            } else {
+                Ok(pi_plugin::BeforeAgentStartPatch::default())
+            }
+        }
+    }
+
+    let force_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_path = config.agent_dir.join("sessions/compose.jsonl");
+    let single_root_config = {
+        let mut copy = config.clone();
+        copy.workspace = None;
+        copy
+    };
+    let pi = Pi::builder(config).build().unwrap();
+    let mut create_opts = pi_coding::CreateSessionOptionsWorkspaceExt::with_workspace(
+        pi_coding::jsonl_session_options(&session_path),
+        workspace.spec(),
+    )
+    .unwrap();
+    create_opts.generation_overlay = pi_session::SessionGenerationOverlay::new().with_plugin({
+        let force_flag = Arc::clone(&force_flag);
+        move || Arc::new(MidChainForceOverride(Arc::clone(&force_flag)))
+    });
+    let session = pi.sessions().create_session(create_opts).await.unwrap();
+    super::mcp_test_support::wait_for_tools(&session, &["mcp__docs__lookup"]).await;
+
+    let extract_system = |req: &serde_json::Value| -> String {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Turn 1: parent session gets structured sections + transient Hermes memory; `.jsonl` omits Hermes memory.
+    session.current().prompt("Turn one").await.unwrap();
+    let turn1_prompt = extract_system(&requests.lock().unwrap()[0]);
+    assert!(turn1_prompt.contains("<subagents>\nAgent collaboration: spawn_agent"));
+    assert!(
+        turn1_prompt.contains("<mcp_servers>\nMCP servers whose tools are not declared to you.")
+    );
+    assert!(turn1_prompt.contains("<workspace>\nWorking directory:"));
+    assert!(turn1_prompt.contains("PROJECT_CONTEXT_SENTINEL"));
+    assert!(!turn1_prompt.contains("IGNORED_HERMES_CONTEXT"));
+    assert!(turn1_prompt.contains("DURABLE_HERMES_FACT"));
+    assert!(!turn1_prompt.contains("Never injected namespace guidance."));
+
+    let raw_jsonl = fs::read_to_string(&session_path).unwrap();
+    assert!(!raw_jsonl.contains("DURABLE_HERMES_FACT"));
+    let snapshot_msgs = session.current().snapshot().agent.messages;
+    let head_system = snapshot_msgs
+        .iter()
+        .find_map(|m| match m {
+            Message::System(s) => Some(s),
+            _ => None,
+        })
+        .expect("leading SystemMessage persisted");
+    for section_name in ["subagents", "mcp_servers", "workspace"] {
+        assert!(
+            head_system
+                .sections
+                .iter()
+                .any(|(name, val)| name == section_name && val.is_some()),
+            "missing persisted section {section_name}"
+        );
+    }
+
+    // Turn 2: deselecting `spawn_agent` emits a `("subagents", None)` removal delta.
+    let without_spawn = session
+        .current()
+        .snapshot()
+        .agent
+        .active_tools
+        .iter()
+        .filter(|name| name.as_str() != "spawn_agent")
+        .cloned()
+        .collect::<Vec<_>>();
+    session.current().set_active_tools(without_spawn).unwrap();
+    requests.lock().unwrap().clear();
+    session.current().prompt("Turn two").await.unwrap();
+    let turn2_prompt = extract_system(&requests.lock().unwrap()[0]);
+    assert!(!turn2_prompt.contains("Agent collaboration: spawn_agent"));
+    assert!(turn2_prompt.contains("<mcp_servers>"));
+    assert!(turn2_prompt.contains("<workspace>"));
+    assert!(turn2_prompt.contains("DURABLE_HERMES_FACT"));
+    let latest_system = session
+        .current()
+        .snapshot()
+        .agent
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        latest_system
+            .sections
+            .contains(&("subagents".to_string(), None))
+    );
+
+    // Turn 3: re-activate `spawn_agent` and spawn `isolated-scout` child subagent.
+    let mut with_spawn = session.current().snapshot().agent.active_tools.to_vec();
+    with_spawn.push("spawn_agent".into());
+    session.current().set_active_tools(with_spawn).unwrap();
+    requests.lock().unwrap().clear();
+    session
+        .current()
+        .prompt("DELEGATE_SCOUT_TURN")
+        .await
+        .unwrap();
+    let child_prompt = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = requests.lock().unwrap().iter().find_map(|req| {
+                let is_child = req["messages"].as_array()?.iter().any(|m| {
+                    m["role"].as_str() == Some("user")
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("CHILD_SCOUT_TASK"))
+                });
+                is_child.then(|| extract_system(req))
+            }) {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("child subagent request observed");
+
+    assert!(child_prompt.contains("You are an isolated recon subagent fixture."));
+    assert!(child_prompt.contains("<skills>"));
+    assert!(child_prompt.contains(SKILL_NAME));
+    assert!(child_prompt.contains("<cwd>"));
+    assert!(child_prompt.contains("<mcp_servers>"));
+    assert!(child_prompt.contains("<workspace>"));
+    assert!(child_prompt.contains("DURABLE_HERMES_FACT"));
+    assert!(child_prompt.contains("Collaboration identity: your exact agent id is"));
+    assert!(!child_prompt.contains("PROJECT_CONTEXT_SENTINEL"));
+    assert!(!child_prompt.contains("IGNORED_HERMES_CONTEXT"));
+    assert!(!child_prompt.contains("<subagents>"));
+
+    // Verify child subagent journal persisted zero unspecialized parent SystemMessage entries.
+    fn collect_jsonl_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_jsonl_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut all_jsonl = Vec::new();
+    collect_jsonl_files(&single_root_config.agent_dir, &mut all_jsonl);
+    let child_jsonl = all_jsonl
+        .into_iter()
+        .filter(|path| path != &session_path)
+        .find_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            text.contains("CHILD_SCOUT_TASK").then_some(text)
+        })
+        .expect("child subagent journal must exist on disk");
+    assert!(
+        !child_jsonl.contains("You are a coding assistant running inside pi"),
+        "child journal must not persist unspecialized parent preamble"
+    );
+    assert!(
+        !child_jsonl.contains("\"sections\":{"),
+        "child journal must suppress parent SystemMessage.sections persistence"
+    );
+
+    // Turn 4: explicit mid-chain forced prompt (running after Hermes/Subagents/MCP and before WorkspacePlugin)
+    // must deliver `"EXACT_FORCED_OVERRIDE"` verbatim while keeping `"workspace"` intact in transcript sections.
+    force_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    requests.lock().unwrap().clear();
+    session.current().prompt("Turn four forced").await.unwrap();
+    let turn4_prompt = extract_system(&requests.lock().unwrap()[0]);
+    assert_eq!(turn4_prompt, "EXACT_FORCED_OVERRIDE");
+    assert!(
+        !fs::read_to_string(&session_path)
+            .unwrap()
+            .contains("EXACT_FORCED_OVERRIDE")
+    );
+    assert!(
+        !session
+            .current()
+            .snapshot()
+            .agent
+            .messages
+            .iter()
+            .any(|m| matches!(
+                m,
+                Message::System(s) if s.sections.contains(&("workspace".to_string(), None))
+            )),
+        "explicit mid-chain force must not drop downstream WorkspacePlugin from transcript_sections"
+    );
+    force_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    pi.sessions().shutdown().await.unwrap();
+
+    // Turn 5: reopening the saved session with a single-root workspace config (removing the second root)
+    // must emit a `("workspace", None)` removal delta and omit `<workspace>` from outgoing requests.
+    let mut saved_lines: Vec<serde_json::Value> = fs::read_to_string(&session_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    if let Some(meta) = saved_lines[0]
+        .get_mut("metadata")
+        .and_then(|m| m.as_object_mut())
+    {
+        meta.remove("pi-rs.workspace");
+    }
+    let rewritten = saved_lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&session_path, rewritten).unwrap();
+
+    let pi_single = Pi::builder(single_root_config).build().unwrap();
+    let resumed_single = pi_single
+        .sessions()
+        .open_session(&session_path, Default::default())
+        .await
+        .unwrap();
+    super::mcp_test_support::wait_for_tools(&resumed_single, &["mcp__docs__lookup"]).await;
+    requests.lock().unwrap().clear();
+    resumed_single
+        .current()
+        .prompt("Turn five single root")
+        .await
+        .unwrap();
+    let turn5_prompt = extract_system(&requests.lock().unwrap()[0]);
+    assert!(!turn5_prompt.contains("<workspace>"));
+    assert!(
+        resumed_single
+            .current()
+            .snapshot()
+            .agent
+            .messages
+            .iter()
+            .rev()
+            .any(|m| matches!(
+                m,
+                Message::System(s) if s.sections.contains(&("workspace".to_string(), None))
+            )),
+        "emptying workspace section must emit (\"workspace\", None) removal delta"
+    );
+
+    pi_single.sessions().shutdown().await.unwrap();
+    server.abort();
+}

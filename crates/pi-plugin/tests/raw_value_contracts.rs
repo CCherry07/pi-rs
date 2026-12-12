@@ -41,6 +41,7 @@ fn public_plugin_open_json_contracts_are_raw_values() {
         text: "fixture".into(),
         options: Arc::clone(&raw),
         sections: None,
+        transcript_sections: None,
         forced: false,
         active_tools: Vec::new(),
         hidden_tools: Vec::new(),

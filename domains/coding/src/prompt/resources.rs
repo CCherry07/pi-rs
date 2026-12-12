@@ -27,12 +27,6 @@ pub(crate) struct ResourceLoaderOptions {
     pub system_prompt: Option<String>,
     pub append_system_prompts: Option<Vec<String>>,
     pub load_context_files: bool,
-    #[serde(default = "default_hermes_context")]
-    pub include_hermes_context: bool,
-}
-
-fn default_hermes_context() -> bool {
-    true
 }
 
 impl ResourceLoaderOptions {
@@ -44,7 +38,6 @@ impl ResourceLoaderOptions {
             system_prompt: None,
             append_system_prompts: None,
             load_context_files: true,
-            include_hermes_context: true,
         }
     }
 }
@@ -91,12 +84,7 @@ pub(crate) fn load_resources(options: &ResourceLoaderOptions) -> LoadedResources
         .filter_map(|source| load_prompt_source(Some(source), &mut diagnostics))
         .collect();
     let context_files = if options.load_context_files {
-        load_context_files(
-            &cwd,
-            &agent_dir,
-            options.include_hermes_context,
-            &mut diagnostics,
-        )
+        load_context_files(&cwd, &agent_dir, &mut diagnostics)
     } else {
         Vec::new()
     };
@@ -134,28 +122,27 @@ fn load_prompt_source(
 
 #[cfg(test)]
 fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
-    load_context_files(cwd, agent_dir, true, &mut Vec::new())
+    load_context_files(cwd, agent_dir, &mut Vec::new())
 }
 
 fn load_context_files(
     cwd: &Path,
     agent_dir: &Path,
-    include_hermes: bool,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Vec<ContextFile> {
     let cwd = absolute(cwd);
     let agent_dir = absolute(agent_dir);
     let mut output = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(file) = load_context_from_dir(&agent_dir, include_hermes, diagnostics) {
+    if let Some(file) = load_context_from_dir(&agent_dir, diagnostics) {
         seen.insert(absolute(&file.path));
         output.push(file);
     }
     let mut ancestors = Vec::new();
-    let shadowed_context = find_shadowed_context_file(&cwd, include_hermes, diagnostics);
+    let shadowed_context = find_shadowed_context_file(&cwd, diagnostics);
     let mut current = Some(cwd.as_path());
     while let Some(dir) = current {
-        if let Some(file) = load_context_from_dir(dir, include_hermes, diagnostics) {
+        if let Some(file) = load_context_from_dir(dir, diagnostics) {
             let path = absolute(&file.path);
             // Compare the directory, rather than resolving the file symlink:
             // a linked worktree may point its instructions at the main copy.
@@ -177,24 +164,19 @@ fn load_context_files(
 
 fn load_context_from_dir(
     dir: &Path,
-    include_hermes: bool,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Option<ContextFile> {
-    include_hermes
-        .then_some("HERMES.md")
-        .into_iter()
-        .chain(CONTEXT_CANDIDATES.iter().copied())
-        .find_map(|name| {
-            let path = dir.join(name);
-            path.is_file()
-                .then(|| {
-                    read_text(&path, diagnostics).map(|content| ContextFile {
-                        path: absolute(&path),
-                        content,
-                    })
+    CONTEXT_CANDIDATES.iter().copied().find_map(|name| {
+        let path = dir.join(name);
+        path.is_file()
+            .then(|| {
+                read_text(&path, diagnostics).map(|content| ContextFile {
+                    path: absolute(&path),
+                    content,
                 })
-                .flatten()
-        })
+            })
+            .flatten()
+    })
 }
 
 fn read_text(path: &Path, diagnostics: &mut Vec<ResourceDiagnostic>) -> Option<String> {
@@ -237,7 +219,6 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 /// their normal inheritance. Git metadata is read without spawning Git.
 fn find_shadowed_context_file(
     cwd: &Path,
-    include_hermes: bool,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Option<PathBuf> {
     let (worktree_root, common_git_dir) = find_git_paths(cwd)?;
@@ -251,7 +232,7 @@ fn find_shadowed_context_file(
     if !nested || !paths_equal(&canonicalize(&main_repo_root.join(".git")), &common_git_dir) {
         return None;
     }
-    let context = load_context_from_dir(&worktree_root, include_hermes, diagnostics)?;
+    let context = load_context_from_dir(&worktree_root, diagnostics)?;
     Some(main_repo_root.join(context.path.file_name()?))
 }
 
@@ -454,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn hermes_md_is_the_preferred_repository_context_file() {
+    fn hermes_md_is_ignored_in_favor_of_legacy_pi_context_candidates() {
         let root = tempdir();
         let agent = root.join("agent");
         let project = root.join("project");
@@ -463,25 +444,15 @@ mod tests {
         std::fs::write(project.join("HERMES.md"), "hermes").unwrap();
         std::fs::write(project.join("AGENTS.md"), "agents").unwrap();
 
-        let contexts = load_project_context_files(&project, &agent);
-
+        let options = ResourceLoaderOptions::new(&project, &agent);
+        let contexts = load_resources(&options).context_files;
         let project_contexts = contexts
             .iter()
             .filter(|context| context.path.starts_with(&project))
             .collect::<Vec<_>>();
         assert_eq!(project_contexts.len(), 1);
-        assert_eq!(project_contexts[0].content, "hermes");
-        assert_eq!(project_contexts[0].path, project.join("HERMES.md"));
-
-        let mut options = ResourceLoaderOptions::new(&project, &agent);
-        options.include_hermes_context = false;
-        let contexts = load_resources(&options).context_files;
-        let project_context = contexts
-            .iter()
-            .find(|context| context.path.starts_with(&project))
-            .unwrap();
-        assert_eq!(project_context.path, project.join("AGENTS.md"));
-        assert_eq!(project_context.content, "agents");
+        assert_eq!(project_contexts[0].path, project.join("AGENTS.md"));
+        assert_eq!(project_contexts[0].content, "agents");
     }
 
     fn tempdir() -> PathBuf {

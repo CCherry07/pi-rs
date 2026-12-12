@@ -184,7 +184,16 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
     );
     assert!(session_path.exists());
     assert!(
-        provider_requests.lock().unwrap()[0]["messages"]
+        session
+            .current()
+            .catalog()
+            .tool_infos()
+            .into_iter()
+            .filter_map(|info| info.discovery.namespace.and_then(|ns| ns.instructions))
+            .any(|text| text.contains("Resource fixture instructions."))
+    );
+    assert!(
+        !provider_requests.lock().unwrap()[0]["messages"]
             .to_string()
             .contains("Resource fixture instructions.")
     );
